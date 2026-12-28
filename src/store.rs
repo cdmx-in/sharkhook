@@ -13,6 +13,10 @@ use std::{
 
 /// Bytes kept per flow. Traffic past this is still forwarded, and the flow is marked as cut.
 const MAX_KEPT: u64 = 16 * 1024 * 1024;
+/// Bytes kept per project, so that recording cannot fill the disk.
+const MAX_PROJECT: u64 = 10 * 1024 * 1024 * 1024;
+/// Bytes in front of each record: side, time, length.
+const RECORD_HEAD: u64 = 13;
 
 #[derive(Clone, Default)]
 pub struct Flow {
@@ -62,6 +66,7 @@ pub fn joined(chunks: &[Chunk], from_client: bool) -> Vec<u8> {
 struct Capture {
     file: fs::File,
     room: u64,
+    used: Arc<AtomicU64>,
     cut_mark: Option<PathBuf>,
 }
 
@@ -74,20 +79,20 @@ pub struct Rec {
 
 impl Rec {
     pub fn write(&self, data: &[u8]) -> io::Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
         let mut c = self.capture.lock().unwrap();
         let n = (data.len() as u64).min(c.room) as usize;
-        if n > 0 {
+        // An empty datagram is a record too.
+        if c.room > 0 {
             let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-            let mut record = Vec::with_capacity(13 + n);
+            let mut record = Vec::with_capacity(RECORD_HEAD as usize + n);
             record.push(!self.from_client as u8);
             record.extend(ms.to_le_bytes());
             record.extend((n as u32).to_le_bytes());
             record.extend(&data[..n]);
             c.file.write_all(&record)?;
-            c.room -= n as u64;
+            // Many tiny records take more room than their data.
+            c.room = c.room.saturating_sub(record.len() as u64);
+            c.used.fetch_add(record.len() as u64, Ordering::Relaxed);
         }
         if n < data.len()
             && let Some(mark) = c.cut_mark.take()
@@ -101,12 +106,18 @@ impl Rec {
 pub struct Store {
     pub dir: PathBuf,
     next: AtomicU64,
+    used: Arc<AtomicU64>,
     flows: Mutex<Vec<Flow>>,
 }
 
 /// Control characters from traffic must not reach the index or a terminal.
 pub fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// Prints a problem. Not eprintln!: it panics when the pipe is closed, and errors can quote hostile input.
+pub fn warn(problem: impl std::fmt::Display) {
+    let _ = writeln!(io::stderr(), "sharkhook: {}", clean(&problem.to_string()));
 }
 
 /// Creates a directory only this user can read: flows hold passwords and cookies.
@@ -130,13 +141,29 @@ pub fn private_file() -> fs::OpenOptions {
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Store> {
         private_dir(dir)?;
-        let last = fs::read_dir(dir)?
-            .filter_map(|e| e.ok()?.path().file_stem()?.to_str()?.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0);
-        let index = fs::read_to_string(dir.join("index.tsv")).unwrap_or_default();
-        let flows = index.lines().filter_map(parse_line).collect();
-        Ok(Store { dir: dir.to_path_buf(), next: AtomicU64::new(last + 1), flows: Mutex::new(flows) })
+        let (mut last, mut used) = (0, 0);
+        for entry in fs::read_dir(dir)?.flatten() {
+            if let Some(id) = entry.path().file_stem().and_then(|s| s.to_str()?.parse::<u64>().ok()) {
+                last = last.max(id);
+                used += entry.metadata().map_or(0, |m| m.len());
+            }
+        }
+        let path = dir.join("index.tsv");
+        let index = match fs::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            index => index?,
+        };
+        // A full disk or a power cut can leave half a line. Only that flow is lost.
+        if index.last().is_some_and(|&b| b != b'\n') {
+            fs::OpenOptions::new().append(true).open(&path)?.write_all(b"\n")?;
+        }
+        let flows = String::from_utf8_lossy(&index).lines().filter_map(parse_line).collect();
+        Ok(Store {
+            dir: dir.to_path_buf(),
+            next: AtomicU64::new(last + 1),
+            used: Arc::new(AtomicU64::new(used)),
+            flows: Mutex::new(flows),
+        })
     }
 
     fn path(&self, id: u64, ext: &str) -> PathBuf {
@@ -149,8 +176,11 @@ impl Store {
             let id = self.next.fetch_add(1, Ordering::SeqCst);
             match private_file().write(true).create_new(true).open(self.path(id, "cap")) {
                 Ok(file) => {
-                    let capture =
-                        Arc::new(Mutex::new(Capture { file, room: MAX_KEPT, cut_mark: Some(self.path(id, "cut")) }));
+                    let used = self.used.clone();
+                    let full = used.load(Ordering::Relaxed) >= MAX_PROJECT;
+                    let room = if full { 0 } else { MAX_KEPT };
+                    let capture = Capture { file, room, used, cut_mark: Some(self.path(id, "cut")) };
+                    let capture = Arc::new(Mutex::new(capture));
                     let up = Rec { capture: capture.clone(), from_client: true };
                     return Ok((id, up, Rec { capture, from_client: false }));
                 }
@@ -176,11 +206,14 @@ impl Store {
             .open(self.dir.join("index.tsv"))
             .and_then(|mut f| f.write_all(line.as_bytes()));
         if let Err(e) = saved {
-            eprintln!("sharkhook: could not save flow {}: {e}", flow.id);
+            warn(format!("could not save flow {}: {e}", flow.id));
         }
-        // Not println!: it panics when the output pipe is closed.
-        let _ = writeln!(io::stdout(), "{}", flow.summary());
+        let line = flow.summary();
         flows.push(flow);
+        // A paused terminal blocks here; the window still needs the list.
+        drop(flows);
+        // Not println!: it panics when the output pipe is closed.
+        let _ = writeln!(io::stdout(), "{line}");
     }
 
     pub fn flows(&self) -> MutexGuard<'_, Vec<Flow>> {
@@ -217,15 +250,51 @@ impl Store {
 }
 
 fn parse_line(line: &str) -> Option<Flow> {
-    let mut f = line.split('\t');
+    // The project may come from someone else.
+    let mut f = line.split('\t').map(clean);
     Some(Flow {
         id: f.next()?.parse().ok()?,
-        kind: f.next()?.into(),
-        host: f.next()?.into(),
+        kind: f.next()?,
+        host: f.next()?,
         port: f.next()?.parse().ok()?,
-        method: f.next()?.into(),
-        path: f.next()?.into(),
+        method: f.next()?,
+        path: f.next()?,
         status: f.next()?.parse().ok()?,
-        note: f.next().unwrap_or_default().into(),
+        note: f.next().unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_are_limited_and_a_damaged_index_keeps_the_rest() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-store-{}", std::process::id()));
+        let store = Store::open(&dir).unwrap();
+        let (tiny, up, _) = store.new_flow().unwrap();
+        up.write(b"").unwrap();
+        up.write(b"x").unwrap();
+        assert_eq!(store.chunks(tiny).unwrap().len(), 2);
+        // Records of one byte must not grow the file far past the limit.
+        up.capture.lock().unwrap().room = 100;
+        (0..50).for_each(|_| up.write(b"y").unwrap());
+        assert!(store.is_cut(tiny) && store.size(tiny) < 200, "{}", store.size(tiny));
+
+        store.used.store(MAX_PROJECT, Ordering::Relaxed);
+        let (full, up, _) = store.new_flow().unwrap();
+        up.write(b"not kept").unwrap();
+        assert!(store.is_cut(full) && store.size(full) == 0);
+
+        store.add(Flow { id: 1, kind: "http".into(), host: "a".into(), ..Flow::default() });
+        let index = dir.join("index.tsv");
+        let whole = fs::read(&index).unwrap();
+        fs::write(&index, [&whole, b"2\thttp\tb\x1b[2J\t80\tGET\t/\t200\t\n3\thttp\t\xef\xbf".as_slice()].concat())
+            .unwrap();
+        let store = Store::open(&dir).unwrap();
+        store.add(Flow { id: 4, kind: "http".into(), ..Flow::default() });
+        let list: Vec<String> = Store::open(&dir).unwrap().flows().iter().map(Flow::summary).collect();
+        assert!(list.len() == 3 && !list.concat().contains('\x1b'), "{list:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

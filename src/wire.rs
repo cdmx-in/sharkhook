@@ -62,7 +62,10 @@ impl Head {
     /// Lines that different HTTP parsers are known to read differently.
     fn irregular(&self) -> bool {
         let bare_lf = (0..self.0.len()).any(|i| self.0[i] == b'\n' && (i == 0 || self.0[i - 1] != b'\r'));
+        // Includes a carriage return without a line feed.
+        let control = self.lines().flatten().any(|&b| b < 0x20 && b != b'\t');
         bare_lf
+            || control
             || self.lines().skip(1).filter(|l| !l.is_empty()).any(|l| match l.iter().position(|&b| b == b':') {
                 Some(colon) => colon == 0 || l[..colon].iter().any(u8::is_ascii_whitespace),
                 None => true,
@@ -173,12 +176,15 @@ where
     Ok(line)
 }
 
+/// The size on a chunk's first line. Only hex digits: `+5` or ` 5` is read differently elsewhere.
 pub fn chunk_size(line: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(line).ok()?;
-    u64::from_str_radix(text.split(';').next()?.trim(), 16).ok()
+    let digits = line.strip_suffix(b"\r\n")?.split(|&b| b == b';').next()?;
+    let digits = std::str::from_utf8(digits).ok().filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    u64::from_str_radix(digits, 16).ok()
 }
 
-pub async fn relay<R, W>(r: &mut R, w: &mut W, body: Body, rec: Option<&Rec>) -> io::Result<()>
+/// Returns false if a chunked body had something parsers disagree on; the rest was then passed on as it came.
+pub async fn relay<R, W>(r: &mut R, w: &mut W, body: Body, rec: Option<&Rec>) -> io::Result<bool>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -195,7 +201,10 @@ where
             copy(r, w, u64::MAX, rec).await?;
         }
         Body::Chunked => loop {
-            let size = chunk_size(&line(r, w, rec).await?).ok_or_else(|| bad("bad chunk size"))?;
+            let Some(size) = chunk_size(&line(r, w, rec).await?) else {
+                copy(r, w, u64::MAX, rec).await?;
+                return Ok(false);
+            };
             if size == 0 {
                 // Trailers, then a blank line.
                 while !matches!(line(r, w, rec).await?.as_slice(), b"\r\n" | b"\n") {}
@@ -204,10 +213,13 @@ where
             if copy(r, w, size, rec).await? != size {
                 return Err(short());
             }
-            line(r, w, rec).await?;
+            if line(r, w, rec).await? != b"\r\n" {
+                copy(r, w, u64::MAX, rec).await?;
+                return Ok(false);
+            }
         },
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -231,8 +243,14 @@ mod tests {
             "POST / HTTP/1.1\nContent-Length: 4\n\n",
             "POST / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
             "POST / HTTP/1.1\r\nA: b\r\n folded\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: \x0bchunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nA: b\rContent-Length: 4\r\n\r\n",
         ] {
             assert!(request(odd).1, "{odd:?}");
+        }
+        assert_eq!(chunk_size(b"1f;a=b\r\n"), Some(31));
+        for odd in ["+5\r\n", " 5\r\n", "5\n", "\r\n", "5 ;a\r\n"] {
+            assert_eq!(chunk_size(odd.as_bytes()), None, "{odd:?}");
         }
     }
 }

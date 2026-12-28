@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use crate::store::{Chunk, Flow, Store, private_file};
+use crate::store::{Store, private_file};
 
 const TCP: u8 = 6;
 const UDP: u8 = 17;
@@ -44,12 +44,15 @@ fn tcp(ports: (u16, u16), seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8>
     s
 }
 
-pub fn write(out: &mut impl Write, flows: &[(Flow, Vec<Chunk>)]) -> io::Result<()> {
+/// Reads one flow at a time: all of them together may not fit in memory.
+fn write(out: &mut impl Write, store: &Store, ids: &[u64]) -> io::Result<()> {
     out.write_all(&0xa1b2_c3d4_u32.to_le_bytes())?;
     out.write_all(&[2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
     out.write_all(&262_144_u32.to_le_bytes())?;
     out.write_all(&101_u32.to_le_bytes())?; // raw IP
-    for (flow, chunks) in flows {
+    for &id in ids {
+        let Some(flow) = store.get(id) else { continue };
+        let chunks = store.chunks(id)?;
         let [hi, lo] = (flow.id as u16).to_be_bytes();
         let (client, server) = ([10, 1, hi, lo], [10, 2, hi, lo]);
         // Decrypted traffic on a TLS port would be read as TLS, so it is moved to the HTTP port.
@@ -58,7 +61,7 @@ pub fn write(out: &mut impl Write, flows: &[(Flow, Vec<Chunk>)]) -> io::Result<(
         let up = (40000 + (flow.id % 20000) as u16, port);
         let down = (up.1, up.0);
         if flow.kind == "udp" {
-            for c in chunks {
+            for c in &chunks {
                 let data = &c.data[..c.data.len().min(65507)];
                 let (ports, from, to) = if c.from_client { (up, client, server) } else { (down, server, client) };
                 let mut segment =
@@ -74,7 +77,7 @@ pub fn write(out: &mut impl Write, flows: &[(Flow, Vec<Chunk>)]) -> io::Result<(
         packet(out, start, server, client, TCP, &tcp(down, 0, 1, SYN | ACK, &[]))?;
         packet(out, start, client, server, TCP, &tcp(up, 1, 1, ACK, &[]))?;
         let (mut sent, mut received) = (1_u32, 1_u32);
-        for c in chunks {
+        for c in &chunks {
             for data in c.data.chunks(16 * 1024) {
                 let n = data.len() as u32;
                 if c.from_client {
@@ -92,13 +95,15 @@ pub fn write(out: &mut impl Write, flows: &[(Flow, Vec<Chunk>)]) -> io::Result<(
 
 /// Writes the given flows to `path`. The file holds decrypted traffic, so only this user can read it.
 pub fn export(store: &Store, ids: &[u64], path: &Path) -> io::Result<()> {
-    let mut flows = Vec::new();
-    for &id in ids {
-        if let Some(flow) = store.get(id) {
-            flows.push((flow, store.chunks(id)?));
-        }
+    let file = private_file().write(true).create(true).truncate(false).open(path)?;
+    // Not for a pipe such as /dev/stdout.
+    if file.metadata()?.is_file() {
+        // The file may be an old one that others can read.
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        file.set_len(0)?;
     }
-    let mut out = io::BufWriter::new(private_file().write(true).create(true).truncate(true).open(path)?);
-    write(&mut out, &flows)?;
+    let mut out = io::BufWriter::new(file);
+    write(&mut out, store, ids)?;
     out.flush()
 }

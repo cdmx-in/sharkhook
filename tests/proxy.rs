@@ -207,11 +207,18 @@ async fn https_is_decrypted_resent_and_exported() {
     assert_eq!(seen(&mut rx).await, request);
 
     let pcap = w.dir.join("out.pcap");
+    // An older export that others can read must not stay that way.
+    std::fs::write(&pcap, "old").unwrap();
     let (ok, message) = cli(&w, &["pcap", pcap.to_str().unwrap()]);
     assert!(ok, "{message}");
     let bytes = std::fs::read(&pcap).unwrap();
     assert_eq!(&bytes[..4], &0xa1b2_c3d4_u32.to_le_bytes());
     assert!(bytes.windows(request.len()).any(|w| w == request));
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&pcap).unwrap().permissions()) & 0o777,
+        0o600
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -454,4 +461,65 @@ async fn socks_udp_serves_only_its_client_and_ends_with_the_connection() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let _ = client.send(&packet(0, b"late")).await;
     assert_eq!(answer(&client, 500).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_answer_to_a_large_upload_reaches_the_client() {
+    let w = start("early", &[], 1);
+    let refusal = b"HTTP/1.1 413 Too Large\r\nContent-Length: 3\r\n\r\nbig";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            // Closes with most of the upload unread, which resets the connection.
+            read_exact(&mut tcp, 10).await;
+            tcp.write_all(refusal).await.unwrap();
+        }
+    });
+    for _ in 0..20 {
+        let client = TcpStream::connect(&w.addrs[0]).await.unwrap();
+        let (mut r, mut s) = client.into_split();
+        let head = format!("POST http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: h\r\nContent-Length: 4000000\r\n\r\n");
+        let upload = tokio::spawn(async move {
+            s.write_all(head.as_bytes()).await?;
+            s.write_all(&vec![b'x'; 4_000_000]).await
+        });
+        let got = read_exact(&mut r, refusal.len()).await;
+        assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(refusal));
+        let _ = upload.await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_an_irregular_request_the_next_one_goes_to_its_own_server() {
+    let w = start("irregular", &[], 1);
+    let folded = b"GET / HTTP/1.1\r\nA: b\r\n folded\r\n\r\n";
+    let (port, mut rx) = server(vec![(folded.to_vec(), OK.to_vec())], false).await;
+    let mut client = TcpStream::connect(&w.addrs[0]).await.unwrap();
+    let request = String::from_utf8_lossy(folded).replace(" / ", &format!(" http://127.0.0.1:{port}/ "));
+    exchange(&mut client, request.as_bytes(), OK).await;
+    assert_eq!(seen(&mut rx).await, folded);
+    // The connection ends, so the client has to open a new one for the next request.
+    let _ = client.write_all(b"GET http://127.0.0.1:1/ HTTP/1.1\r\nCookie: for-b-only\r\n\r\n").await;
+    assert_eq!(read_exact(&mut client, 1).await, b"");
+    assert!(timeout(Duration::from_millis(300), rx.recv()).await.is_err(), "the first server got the second request");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn odd_chunks_pass_through_unchanged_and_ssh_is_not_read_as_http() {
+    let w = start("odd", &[], 1);
+    let odd = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n";
+    let (port, mut rx) = server(vec![(odd.to_vec(), OK.to_vec())], false).await;
+    let mut client = TcpStream::connect(&w.addrs[0]).await.unwrap();
+    let request = String::from_utf8_lossy(odd).replace(" / ", &format!(" http://127.0.0.1:{port}/ "));
+    exchange(&mut client, request.as_bytes(), OK).await;
+    assert_eq!(seen(&mut rx).await, odd);
+
+    let (port, _rx) = server(vec![(b"SSH-2.0-client\r\n".to_vec(), b"SSH-2.0-server\r\n".to_vec())], false).await;
+    let mut client = TcpStream::connect(&w.addrs[0]).await.unwrap();
+    let connect = format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n");
+    exchange(&mut client, connect.as_bytes(), b"HTTP/1.1 200 Connection established\r\n\r\n").await;
+    exchange(&mut client, b"SSH-2.0-client\r\n", b"SSH-2.0-server\r\n").await;
+    let (_, list) = cli(&w, &["list"]);
+    assert!(list.contains(&format!("tcp://127.0.0.1:{port}")), "{list}");
 }
