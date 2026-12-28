@@ -6,7 +6,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -30,6 +30,22 @@ pub struct Flow {
     pub path: String,
     pub status: u16,
     pub note: String,
+    /// When it was seen, in milliseconds since 1970; 0 in projects from before this was kept.
+    pub ms: u64,
+}
+
+/// Called when there may be something new to show. Set by the window.
+pub static ON_CHANGE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Not while holding a lock that the window also takes.
+pub fn changed() {
+    if let Some(f) = ON_CHANGE.get() {
+        f();
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 impl Flow {
@@ -84,10 +100,9 @@ impl Rec {
         let n = (data.len() as u64).min(c.room) as usize;
         // An empty datagram is a record too.
         if c.room > 0 {
-            let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
             let mut record = Vec::with_capacity(RECORD_HEAD as usize + n);
             record.push(!self.from_client as u8);
-            record.extend(ms.to_le_bytes());
+            record.extend(now_ms().to_le_bytes());
             record.extend((n as u32).to_le_bytes());
             record.extend(&data[..n]);
             c.file.write_all(&record)?;
@@ -100,6 +115,8 @@ impl Rec {
         {
             fs::File::create(mark)?;
         }
+        drop(c);
+        changed();
         Ok(())
     }
 }
@@ -109,6 +126,8 @@ pub struct Store {
     next: AtomicU64,
     used: Arc<AtomicU64>,
     flows: Mutex<Vec<Flow>>,
+    /// Goes up with every change to `flows`.
+    version: AtomicU64,
 }
 
 /// Control characters from traffic must not reach the index or a terminal.
@@ -169,6 +188,7 @@ impl Store {
             next: AtomicU64::new(last + 1),
             used: Arc::new(AtomicU64::new(used)),
             flows: Mutex::new(flows),
+            version: AtomicU64::new(1),
         })
     }
 
@@ -201,12 +221,15 @@ impl Store {
         for field in [&mut flow.host, &mut flow.method, &mut flow.path, &mut flow.note] {
             *field = clean(field);
         }
+        flow.ms = now_ms();
         let mut flows = self.flows.lock().unwrap();
         self.save(&flow);
         let line = flow.summary();
         flows.push(flow);
+        self.version.fetch_add(1, Ordering::Relaxed);
         // A paused terminal blocks here; the window still needs the list.
         drop(flows);
+        changed();
         // Not println!: it panics when the output pipe is closed.
         let _ = writeln!(io::stdout(), "{line}");
     }
@@ -219,14 +242,17 @@ impl Store {
         {
             flow.note = if flow.note.is_empty() { word.into() } else { format!("{}, {word}", flow.note) };
             self.save(flow);
+            self.version.fetch_add(1, Ordering::Relaxed);
         }
+        drop(flows);
+        changed();
     }
 
     /// Appends to the index. A later line for the same flow replaces an earlier one.
     fn save(&self, flow: &Flow) {
         let line = format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            flow.id, flow.kind, flow.host, flow.port, flow.method, flow.path, flow.status, flow.note
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            flow.id, flow.kind, flow.host, flow.port, flow.method, flow.path, flow.status, flow.note, flow.ms
         );
         let saved = private_file()
             .create(true)
@@ -240,6 +266,10 @@ impl Store {
 
     pub fn flows(&self) -> MutexGuard<'_, Vec<Flow>> {
         self.flows.lock().unwrap()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
     }
 
     pub fn get(&self, id: u64) -> Option<Flow> {
@@ -283,6 +313,7 @@ fn parse_line(line: &str) -> Option<Flow> {
         path: f.next()?,
         status: f.next()?.parse().ok()?,
         note: f.next().unwrap_or_default(),
+        ms: f.next().and_then(|ms| ms.parse().ok()).unwrap_or(0),
     })
 }
 
@@ -317,6 +348,9 @@ mod tests {
         store.add(Flow { id: 4, kind: "http".into(), ..Flow::default() });
         let list: Vec<String> = Store::open(&dir).unwrap().flows().iter().map(Flow::summary).collect();
         assert!(list.len() == 3 && !list.concat().contains('\x1b'), "{list:?}");
+        // The time is kept, and a line from before it was kept still reads.
+        let times: Vec<bool> = Store::open(&dir).unwrap().flows().iter().map(|f| f.ms > 0).collect();
+        assert_eq!(times, [true, false, true]);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -95,7 +95,7 @@ fn find_adb() -> io::Result<PathBuf> {
         .find(|p| p.is_file())
         .ok_or_else(|| {
             io::Error::other(
-                "adb was not found. Install Android's platform-tools and add them to PATH, or set ANDROID_HOME",
+                "adb was not found. Install Android's platform-tools and add them to PATH, or set ANDROID_HOME to the SDK",
             )
         })
 }
@@ -131,7 +131,7 @@ fn adb(program: &Path, args: &[&str]) -> io::Result<String> {
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "adb did not answer; is the device still connected?"));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "The device did not answer. Is it still connected?"));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -214,14 +214,14 @@ fn choose(mut devices: Vec<(String, String)>, wanted: Option<&str>) -> io::Resul
     Err(io::Error::other(match devices.as_slice() {
         [(serial, state)] if state == "device" => return Ok(serial.clone()),
         [] if wanted.is_some() => format!("{} is not connected", name(wanted.unwrap_or_default())),
-        [] => "no Android device found. Turn on USB debugging in its Developer options and connect it".into(),
+        [] => "No Android device was found. Turn on USB debugging in its Developer options, then connect it".into(),
         [(serial, state)] if state == "unauthorized" => {
             format!("{}: unlock the device and accept the USB debugging question", name(serial))
         }
         [(serial, state)] => format!("{} is not ready: {}", name(serial), name(state)),
         many => {
             let names: Vec<String> = many.iter().map(|d| name(&d.0)).collect();
-            format!("several devices are connected; choose one with its serial number (--serial): {}", names.join(", "))
+            format!("Several devices are connected. Choose one by its serial number (--serial): {}", names.join(", "))
         }
     }))
 }
@@ -374,7 +374,7 @@ impl Android {
             let serial = choose(connected(&program)?, wanted)?;
             let now = setting(&program, &serial, "http_proxy")?;
             let Some(port) = now.strip_prefix("127.0.0.1:").and_then(|p| p.parse().ok()) else {
-                return Ok(format!("{}: does not point at SharkHook, nothing to undo", shown(serial.as_bytes())));
+                return Ok(format!("{} does not use SharkHook, so there is nothing to undo", shown(serial.as_bytes())));
             };
             devices.push(Device { serial, port, before: NO_PROXY.into() });
         }

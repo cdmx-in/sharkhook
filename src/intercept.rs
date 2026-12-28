@@ -19,7 +19,7 @@ use tokio::{
 
 use crate::{
     decode::varint,
-    store::{Flow, Rec, Store},
+    store::{Flow, Rec, Store, changed},
 };
 
 /// Larger messages are passed on without being held.
@@ -55,13 +55,13 @@ pub enum Framing {
 
 impl Framing {
     pub const ALL: [(Framing, &str); 7] = [
-        (Framing::Reads, "no framing (each read)"),
+        (Framing::Reads, "Each read is a message"),
         (Framing::U16, "2-byte length"),
         (Framing::U16Le, "2-byte length, little-endian"),
         (Framing::U32, "4-byte length"),
         (Framing::U32Le, "4-byte length, little-endian"),
-        (Framing::Varint, "varint length"),
-        (Framing::Grpc, "gRPC (flag, 4-byte length)"),
+        (Framing::Varint, "Varint length"),
+        (Framing::Grpc, "gRPC: flag and 4-byte length"),
     ];
 
     /// Sizes of the header and of the message after it, once enough has arrived to tell.
@@ -278,7 +278,10 @@ impl Queue {
     fn withdraw(&self, id: u64) -> Option<Message> {
         let mut waiting = self.waiting.lock().unwrap();
         let at = waiting.iter().position(|m| m.id == id)?;
-        Some(waiting.remove(at))
+        let message = waiting.remove(at);
+        drop(waiting);
+        changed();
+        Some(message)
     }
 }
 
@@ -350,6 +353,8 @@ impl<'a> Gate<'a> {
             framing,
             reply,
         });
+        drop(waiting);
+        changed();
         None
     }
 

@@ -1,9 +1,11 @@
 # SharkHook
 
-See, decode, hold and resend the network traffic of apps you are testing. One program for Linux and Windows,
-with a window and a command line.
+SharkHook shows you what an app sends and receives, and lets you change it on the way. One small program for Linux
+and Windows, with a window and a command line.
 
-**Only test systems you own or are authorised to test.**
+![The window: a list of flows on the left, a decoded request with its bytes on the right](docs/window-dark.png)
+
+**Only test systems you own or are allowed to test.**
 
 ## What it does
 
@@ -15,16 +17,19 @@ with a window and a command line.
 - **Decoders** with a field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames
   and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, ADB (Android
   Debug Bridge) with its shell and file streams, JSON, form data, gzip, deflate, Brotli and Zstandard.
-- **Hold** a request, edit it, then forward or drop it. **Resend** a captured request with changes.
+- **Hold** a request, edit it, then forward or drop it. **Resend** a recorded request with changes.
 - **Hold and edit binary messages** on TCP, TLS and UDP flows, in either direction, as hex or as Protocol Buffers
   fields.
 - **Export to `.pcap`** to use Wireshark's decoders on the decrypted traffic.
 
 ## Start
 
-Run `sharkhook` with no arguments to open the window. Press **Open test browser**: it starts Chrome, Chromium, Edge
-or Brave with its own profile, already set to use SharkHook and to accept its certificate. Nothing is installed on
-your system. From the command line, `sharkhook browser` starts a proxy and the browser together.
+Run `sharkhook` to open the window, then press **Open test browser**. It starts Chrome, Chromium, Edge or Brave with
+a profile of its own, already set to use SharkHook and to accept its certificate. Nothing is installed on your system.
+From the command line, `sharkhook browser` does both at once.
+
+Every request appears in the list. Search it, filter it by type or result, sort it by any column, and pick a line to
+look inside.
 
 If none of them is installed, the window offers to download Google's Chrome for Testing (about 210 MB, 420 MB on
 disk) into `~/.sharkhook/browser`; `sharkhook browser --download` does the same. It does not update itself: run that
@@ -35,6 +40,26 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 
 For another app, set its HTTP and HTTPS proxy to `127.0.0.1:8080` and make it trust the certificate printed by
 `sharkhook ca` (also at `http://127.0.0.1:8080/ca.pem`).
+
+### The window
+
+- **Hold requests** makes each request wait for you, all of them or only addresses with a certain text. What waits is
+  orange, and nothing else is.
+- **Listeners**, at the bottom, are the addresses apps connect to. **Add a listener** covers everything in the
+  sections below: TCP, TLS, UDP, transparent and DNS.
+- The sun or moon at the top right switches between dark, light and the colours of your system.
+- In a small window the list and the details take turns, and the buttons move into a menu.
+
+| Key | What it does |
+| --- | --- |
+| Up, Down, Page Up, Page Down, Home, End | Move through the flows |
+| Ctrl+F | Search |
+| Ctrl+Enter | Forward what is held, or send an edited request |
+| Esc | Close a dialog, go back, or clear the search |
+| Ctrl+Plus, Ctrl+Minus | Make everything larger or smaller |
+| F1 | Show the keys |
+
+![A held request in light colours, being edited before it goes on](docs/held-light.png)
 
 ### SOCKS5
 
@@ -50,7 +75,7 @@ connects by address, flows show the name from the TLS handshake, or the address 
 
 ### Forwarders
 
-For an app without proxy settings, add a forwarder and point the app at its local port:
+For an app without proxy settings, press **Add a listener** and point the app at its port. On the command line:
 
 ```sh
 sharkhook run --tcp 9000=db.internal:5432 --udp 5300=10.0.0.1:53 --tls 8443=broker.example:8883
@@ -159,11 +184,11 @@ falls back to TCP.
 
 ### Hold and edit binary messages
 
-Every listener at the bottom of the window has two switches, **hold client -> server** and **hold server -> client**.
-While one is on, messages in that direction wait in the window. The other direction goes on.
+Every listener at the bottom of the window has two switches, **Hold from app** and **Hold from server**. While one is
+on, messages in that direction wait in the window. The other direction goes on.
 
-- A UDP datagram is one message. For TCP and TLS, choose how the app separates messages: a 2- or 4-byte length, a varint
-  length, gRPC's 5-byte header, or no framing (each read is a message). Lengths must count only what follows them.
+- A UDP datagram is one message. For TCP and TLS, choose **where a message ends**: after a 2- or 4-byte length, a varint
+  length or gRPC's 5-byte header, or simply after each read. Lengths must count only what follows them.
 - Edit the message as hex. If it is Protocol Buffers, you can also edit it as fields. There is no schema, so each
   line has a field number and what is on the wire:
 
@@ -189,14 +214,15 @@ go away.
 ## Command line
 
 ```
-sharkhook run                 proxy without a window
-sharkhook browser [URL...]    proxy and test browser, until you close the browser
-sharkhook android             proxy for an Android device (--off puts the device back)
-sharkhook list [TEXT]         captured flows
-sharkhook show ID             decoded view of one flow
-sharkhook resend ID           send an HTTP request again (--file to send your own bytes)
-sharkhook pcap FILE [ID...]   export for Wireshark
-sharkhook --help              all options
+sharkhook                     Open the window
+sharkhook browser [URL...]    Open a test browser that is ready to use, and record until you close it
+sharkhook android             Record an Android device (--off puts a device back)
+sharkhook run                 Record without a window
+sharkhook list [TEXT]         List the flows
+sharkhook show ID             Decode one flow
+sharkhook resend ID           Send a request again (--file sends your own bytes)
+sharkhook pcap FILE [ID...]   Save flows for Wireshark
+sharkhook --help              Everything else
 ```
 
 ## Your data
@@ -233,6 +259,13 @@ user folder.
 - The browser's own background requests (updates, time, spelling lists) appear among the flows.
 - Linux needs glibc 2.34 or newer. Under X11 the window also needs `libxkbcommon-x11`. The Windows program is not
   code-signed, so SmartScreen will warn.
+
+## Fonts and icons
+
+The window uses [Atkinson Hyperlegible Next and Mono](https://www.brailleinstitute.org/freefont/) (SIL Open Font
+License 1.1) and [Phosphor](https://phosphoricons.com/) icons (MIT). Only the characters it needs are inside the
+program; other scripts use the fonts of your system. The licences are in `assets/fonts`, the design in
+[docs/design.md](docs/design.md).
 
 ## Build
 
