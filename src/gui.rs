@@ -1,11 +1,10 @@
 //! The window: flows on the left, decoded fields and bytes on the right.
 
 use std::{
-    io,
     net::SocketAddr,
     ops::Range,
-    path::{Path, PathBuf},
-    process::{Child, Command},
+    path::PathBuf,
+    process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,6 +13,7 @@ use eframe::egui::{self, Color32, FontId, RichText, TextFormat, text::LayoutJob}
 use tokio::runtime::Handle;
 
 use crate::{
+    browser::{self, Offer},
     decode::{self, Node, Part},
     pcap,
     proxy::{DEFAULT_LISTEN, Mode, Proxy, forward_spec},
@@ -56,9 +56,12 @@ struct Gui {
     message: Arc<Mutex<String>>,
     open_flow: Arc<Mutex<Option<u64>>>,
     tshark: Arc<Mutex<String>>,
+    /// A browser that can be downloaded, shown until the user answers.
+    offer: Arc<Mutex<Option<Offer>>>,
+    home: PathBuf,
 }
 
-pub fn run(proxy: Arc<Proxy>, runtime: Handle, problem: Option<String>) -> Result<(), eframe::Error> {
+pub fn run(proxy: Arc<Proxy>, runtime: Handle, home: PathBuf, problem: Option<String>) -> Result<(), eframe::Error> {
     #[cfg(windows)]
     hide_own_console();
     let gui = Gui {
@@ -82,6 +85,8 @@ pub fn run(proxy: Arc<Proxy>, runtime: Handle, problem: Option<String>) -> Resul
         message: Arc::new(Mutex::new(problem.unwrap_or_default())),
         open_flow: Arc::default(),
         tshark: Arc::default(),
+        offer: Arc::default(),
+        home,
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
@@ -152,41 +157,6 @@ fn wire_bytes(edit: &str, original: &[u8], fix_length: bool) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn open_browser(proxy: SocketAddr, key_hash: &str, own_profile: PathBuf) -> io::Result<Child> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if cfg!(windows) {
-        for base in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-            let Some(base) = std::env::var_os(base).map(PathBuf::from) else { continue };
-            candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
-            candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
-            candidates.push(base.join(r"Chromium\Application\chrome.exe"));
-        }
-    } else {
-        let names = "google-chrome google-chrome-stable chromium chromium-browser microsoft-edge microsoft-edge-stable";
-        candidates.extend(names.split(' ').map(PathBuf::from));
-    }
-    // Ubuntu's Chromium is a snap, which may not use hidden folders such as ~/.sharkhook.
-    let snap_home = std::env::home_dir().filter(|_| Path::new("/snap/bin/chromium").exists());
-    let ip = if proxy.ip().is_unspecified() { "127.0.0.1".to_string() } else { proxy.ip().to_string() };
-    let started = candidates.into_iter().find_map(|browser| {
-        let profile = match &snap_home {
-            Some(home) if browser.to_string_lossy().starts_with("chromium") => {
-                &home.join("snap/chromium/common/sharkhook-profile")
-            }
-            _ => &own_profile,
-        };
-        Command::new(browser)
-            .arg(format!("--proxy-server={ip}:{}", proxy.port()))
-            .arg("--proxy-bypass-list=<-loopback>")
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--ignore-certificate-errors-spki-list={key_hash}"))
-            .args(["--no-first-run", "--no-default-browser-check", "about:blank"])
-            .spawn()
-            .ok()
-    });
-    started.ok_or_else(|| io::Error::other("no Chrome, Chromium or Edge found"))
-}
-
 fn tree(ui: &mut egui::Ui, nodes: &[Node], depth: usize, field: &mut Option<Range<usize>>, jump: &mut bool) {
     for (i, node) in nodes.iter().enumerate() {
         // Cut first: this runs for every frame, and a label can be a line of many megabytes.
@@ -247,29 +217,67 @@ impl Gui {
         *self.message.lock().unwrap() = text.into();
     }
 
+    /// Starts the test browser, or finds out what can be downloaded when there is none.
+    fn open_browser(&self, addr: SocketAddr) {
+        let message = self.message.clone();
+        if let Some(program) = browser::find(&self.home) {
+            self.say("Browser started. Its traffic appears on the left.");
+            let proxy = self.proxy.clone();
+            // Not a runtime task: closing the window must not wait for the browser.
+            std::thread::spawn(move || {
+                if let Err(e) = browser::run(&program, addr, &proxy.ca.key_hash(), &proxy.store.dir, &[]) {
+                    *message.lock().unwrap() = e.to_string();
+                }
+            });
+            return;
+        }
+        self.say(format!("{} Looking for one to download...", browser::NONE_FOUND));
+        let offer = self.offer.clone();
+        self.runtime.spawn(async move {
+            let text = match browser::lookup().await {
+                Ok(found) => {
+                    *offer.lock().unwrap() = Some(found);
+                    String::new()
+                }
+                Err(e) => format!("{} Install one; the download is not available: {e}", browser::NONE_FOUND),
+            };
+            *message.lock().unwrap() = text;
+        });
+    }
+
+    fn browser_offer(&self, ui: &mut egui::Ui) {
+        let Some(offer) = self.offer.lock().unwrap().clone() else { return };
+        ui.label(format!("{} {offer}", browser::NONE_FOUND));
+        let download = ui.button("Download").on_hover_text("Kept in SharkHook's own folder. Nothing is installed.");
+        if !download.clicked() {
+            if ui.button("Not now").clicked() {
+                *self.offer.lock().unwrap() = None;
+                self.say("");
+            }
+            return;
+        }
+        *self.offer.lock().unwrap() = None;
+        let (home, message, size) = (self.home.clone(), self.message.clone(), offer.size / 1_000_000);
+        self.say("Downloading...");
+        self.runtime.spawn(async move {
+            let progress = |mb| *message.lock().unwrap() = format!("Downloading the browser: {mb} of {size} MB");
+            let text = match browser::download(&offer, home, progress).await {
+                Ok(()) => "The browser is ready. Press \"Open test browser\".".to_string(),
+                Err(e) => format!("Download failed: {e}"),
+            };
+            *message.lock().unwrap() = text;
+        });
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            let http = self.proxy.listening.lock().unwrap().iter().find(|l| l.what.starts_with("HTTP")).map(|l| l.addr);
-            match http {
+            match self.proxy.http_addr() {
                 Some(addr) => {
                     ui.label(mono(format!("proxy {addr}")));
                     if ui.button("Open test browser").clicked() {
-                        let profile = self.proxy.store.dir.join("browser-profile");
-                        match open_browser(addr, &self.proxy.ca.key_hash(), profile) {
-                            Ok(mut browser) => {
-                                self.say("Browser started. Its traffic appears on the left.");
-                                let message = self.message.clone();
-                                std::thread::spawn(move || {
-                                    if let Ok(status) = browser.wait()
-                                        && !status.success()
-                                    {
-                                        *message.lock().unwrap() = format!("The test browser stopped ({status}).");
-                                    }
-                                });
-                            }
-                            Err(e) => self.say(e.to_string()),
-                        }
+                        self.open_browser(addr);
                     }
+                    self.browser_offer(ui);
                 }
                 None => {
                     ui.colored_label(Color32::LIGHT_RED, "no HTTP proxy running");

@@ -337,11 +337,16 @@ async fn pipe(client: Io, server: Io, up: &Rec, down: &Rec) -> io::Result<()> {
     }
 }
 
+/// Client settings that check the server's certificate against Mozilla's list.
+pub fn verified_tls() -> ClientConfig {
+    ClientConfig::builder()
+        .with_root_certificates(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.into() })
+        .with_no_client_auth()
+}
+
 impl Proxy {
     pub fn new(store: Store, ca: Ca, insecure: bool) -> Proxy {
-        let mut tls_config = ClientConfig::builder()
-            .with_root_certificates(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.into() })
-            .with_no_client_auth();
+        let mut tls_config = verified_tls();
         if insecure {
             let algorithms = crypto::ring::default_provider().signature_verification_algorithms;
             tls_config.dangerous().set_certificate_verifier(Arc::new(AcceptAny(algorithms)));
@@ -376,6 +381,11 @@ impl Proxy {
         let task = task.abort_handle();
         self.listening.lock().unwrap().push(Listening { addr: local, what, udp, task });
         Ok(local)
+    }
+
+    /// Address of the first HTTP proxy listener.
+    pub fn http_addr(&self) -> Option<SocketAddr> {
+        self.listening.lock().unwrap().iter().find(|l| l.what.starts_with("HTTP")).map(|l| l.addr)
     }
 
     /// Stops accepting on one listener; open connections finish.

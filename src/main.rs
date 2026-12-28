@@ -4,6 +4,7 @@
 // keeps the binary small and cross-compiles cleanly; aws-lc-rs is the upgrade.
 #![allow(deprecated)]
 
+mod browser;
 mod ca;
 mod decode;
 mod gui;
@@ -27,14 +28,17 @@ const HELP: &str = "sharkhook - see, decode and resend the traffic of the apps y
 
   sharkhook                     open the window
   sharkhook run                 proxy without a window
+  sharkhook browser [URL...]    proxy and a browser set up to use it, until you close the browser
+  sharkhook browser --download  fetch Google's Chrome for Testing, for when no browser is installed
   sharkhook list [TEXT]         captured flows
   sharkhook show ID             decoded view of one flow
   sharkhook resend ID           send an HTTP request again
   sharkhook pcap FILE [ID...]   export for Wireshark (holds decrypted secrets)
   sharkhook ca                  path of the certificate to trust
 
-Listeners (window and run):
-  --listen ADDR                HTTP, HTTPS and SOCKS5 proxy, default 127.0.0.1:8080 ('none' for no proxy)
+Listeners (window, run and browser):
+  --listen ADDR                HTTP, HTTPS and SOCKS5 proxy, default 127.0.0.1:8080 ('none' for no proxy);
+                               for browser, any free port
   --tcp PORT=HOST:PORT         forward TCP and record it
   --tls PORT=HOST:PORT         same, decrypting TLS in between
   --udp PORT=HOST:PORT         forward UDP and record it
@@ -54,6 +58,7 @@ struct Options {
     forwards: Vec<(String, Mode)>,
     project: Option<PathBuf>,
     insecure: bool,
+    download: bool,
     raw: Option<String>,
     file: Option<PathBuf>,
 }
@@ -75,6 +80,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
             }
             "--project" => o.project = Some(value()?.into()),
             "--insecure" => o.insecure = true,
+            "--download" => o.download = true,
             "--raw" => o.raw = Some(value()?),
             "--file" => o.file = Some(value()?.into()),
             "-h" | "--help" => o.words.insert(0, "help".into()),
@@ -122,7 +128,30 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
             let _inside = runtime.enter();
             // A port in use is shown in the window instead of closing it.
             let problem = start(&proxy, o.listen.as_deref(), o.forwards).err().map(|e| e.to_string());
-            gui::run(proxy, runtime.handle().clone(), problem)?;
+            gui::run(proxy, runtime.handle().clone(), home()?, problem)?;
+        }
+        "browser" if o.download => runtime.block_on(async {
+            let offer = browser::lookup().await?;
+            writeln!(out, "Downloading {offer}")?;
+            let home = home()?;
+            let progress = |mb| drop(write!(io::stderr(), "\r{mb} MB"));
+            let done = browser::download(&offer, home.clone(), progress).await;
+            writeln!(io::stderr())?;
+            done?;
+            let program = browser::find(&home).ok_or("the browser is missing after the download")?;
+            writeln!(out, "Ready: {}\nStart it with: sharkhook browser", program.display())?;
+            Ok::<_, Box<dyn Error>>(())
+        })?,
+        "browser" => {
+            let program = browser::find(&home()?)
+                .ok_or_else(|| format!("{} Install one, or run: sharkhook browser --download", browser::NONE_FOUND))?;
+            let proxy = open_proxy(&o)?;
+            let _inside = runtime.enter();
+            // Any free port: the browser is told which, and a window may be using the usual one.
+            start(&proxy, o.listen.as_deref().or(Some("127.0.0.1:0")), o.forwards)?;
+            let addr = proxy.http_addr().ok_or("the browser needs the HTTP proxy; leave out --listen none")?;
+            writeln!(out, "{} uses the proxy on {addr}\nproject: {}", program.display(), proxy.store.dir.display())?;
+            browser::run(&program, addr, &proxy.ca.key_hash(), &proxy.store.dir, &o.words[1..])?;
         }
         "run" => {
             let proxy = open_proxy(&o)?;
