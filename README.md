@@ -10,6 +10,7 @@ with a window and a command line.
 - **HTTP and HTTPS proxy** on `127.0.0.1:8080`. Requests and responses are kept byte for byte.
 - **SOCKS5** on the same port, for TCP and UDP to any number of servers.
 - **TCP, TLS and UDP forwarders** for apps without proxy settings. TLS is decrypted in the middle.
+- **Transparent listener** for apps that ignore proxy settings, with a small DNS server to bring them in.
 - **Decoders** with a field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames
   and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, JSON, form data, gzip, deflate, Brotli
   and Zstandard.
@@ -52,6 +53,62 @@ For an app without proxy settings, add a forwarder and point the app at its loca
 sharkhook run --tcp 9000=db.internal:5432 --udp 5300=10.0.0.1:53 --tls 8443=broker.example:8883
 ```
 
+### Apps that ignore proxy settings
+
+Many desktop, mobile and game clients connect straight to their server. A transparent listener accepts them as if it
+were that server, and finds the real one from the name in the TLS handshake or the `Host` header:
+
+```sh
+sharkhook run --transparent 443 --transparent 80 --resolver 1.1.1.1
+```
+
+- `--transparent 8443=*:443` listens on 8443 but connects to port 443 of the named server.
+- `--transparent 7000=game.example:7000` sends what names no server (other protocols) to `game.example`.
+- `--resolver IP` is the DNS server SharkHook asks for real addresses, and `--resolve NAME=IP` gives one by hand. You
+  need one of them when the hosts file or DNS of this machine points the name at SharkHook, or it would find itself.
+
+The app must trust SharkHook's certificate, as above. **Ports below 1024 need administrator rights** on Linux: run
+`sudo setcap cap_net_bind_service=+ep ./sharkhook` once instead of running all of SharkHook as root. Windows allows
+them to everyone, but another program (often IIS) may hold port 80 or 443.
+
+Then bring the app's connections in, in one of three ways. Undo it when you are done, or the app stays offline.
+
+**Hosts file**, for an app on this machine. Add a line per name:
+
+```
+127.0.0.1 api.example.com
+```
+
+On Linux the file is `/etc/hosts` (edit it as root). On Windows it is `C:\Windows\System32\drivers\etc\hosts`: open
+Notepad with "Run as administrator", save, then run `ipconfig /flushdns`.
+
+**DNS**, for phones, consoles and other devices. SharkHook answers the names you list with its own address, and passes
+every other question to the resolver:
+
+```sh
+sharkhook run --listen none --transparent 0.0.0.0:443 --transparent 0.0.0.0:80 \
+  --dns 0.0.0.0:53 --dns-name '*.example.com' --dns-name example.com --resolver 1.1.1.1
+```
+
+Set this machine's address as the DNS server in the device's network settings. Everyone on the network can use these
+listeners while they run. Devices with "private DNS" or DNS over HTTPS turned on do not ask SharkHook.
+
+**iptables**, on Linux, for apps that connect by address too. Run SharkHook as yourself and the app as another user,
+here `APPUSER`. SharkHook prints these commands for your port but never changes firewall rules:
+
+```sh
+sharkhook run --transparent 8443
+sudo iptables -t nat -A OUTPUT -p tcp -m multiport --dports 80,443 -m owner --uid-owner APPUSER -j REDIRECT --to-ports 8443
+```
+
+SharkHook then sees where each connection was going, so names, `--resolver` and low ports are not needed, and any
+protocol works: leave out `-m multiport --dports 80,443` to capture all TCP. Repeat the command with `-D` instead of
+`-A` to undo it. A rule must never catch SharkHook's own connections. For devices that use this machine as their
+gateway, listen on `0.0.0.0:8443` and use `-A PREROUTING -i INTERFACE` without the `owner` part.
+
+Browsers and many apps try HTTP/3 (UDP) first, which goes past all of this. Block UDP port 443 for the app and it
+falls back to TCP.
+
 ## Command line
 
 ```
@@ -78,7 +135,8 @@ user folder.
 - The HTTP proxy speaks HTTP/1.1. HTTP/2 clients that cannot fall back (gRPC) are passed through as a stream:
   their headers and messages are decoded, but cannot be held or resent.
 - Held requests are HTTP only. Uploads sent in chunks are forwarded without being held.
-- No transparent mode: an app without proxy settings needs a forwarder per target.
+- The transparent listener reads names from TLS and HTTP/1 only. It takes TCP; for UDP, add a forwarder per target.
+  Apps that check for one particular certificate refuse SharkHook's.
 - SOCKS5 has no passwords, no `BIND` and no fragmented datagrams, and it answers "connected" before it has reached
   the server. If neither side sends anything for 0.3 seconds, SharkHook connects to see whether the server speaks
   first; when the client then does, that connection is dropped and a new one is made.
