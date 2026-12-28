@@ -3,13 +3,16 @@
 use std::{
     collections::HashMap,
     io,
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
+    io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf,
+        WriteHalf,
+    },
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, oneshot},
     task::AbortHandle,
@@ -37,6 +40,8 @@ const MAX_HELD: u64 = 8 * 1024 * 1024;
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 type Io = Box<dyn Duplex>;
+/// A connection to a server and the protocol (ALPN) it chose.
+type Connected = (Io, Option<Vec<u8>>);
 type Reader = BufReader<ReadHalf<Io>>;
 type Writer = WriteHalf<Io>;
 
@@ -45,11 +50,13 @@ fn split(io: Io) -> (Reader, Writer) {
     (BufReader::with_capacity(32 * 1024, r), w)
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Target {
     pub host: String,
     pub port: u16,
     pub tls: bool,
+    /// Where to connect, when the client looked `host` up itself.
+    ip: Option<IpAddr>,
 }
 
 pub enum Mode {
@@ -58,6 +65,12 @@ pub enum Mode {
     /// Decrypts the client's TLS and opens a new TLS connection to the target.
     Tls(Target),
     Udp(Target),
+}
+
+/// Where datagrams go: all to one place, or where each says, from one SOCKS client.
+enum Route {
+    Fixed(Target),
+    Socks(SocketAddr),
 }
 
 /// A request waiting for the user. `reply` gets the bytes to send, or `None` to drop it.
@@ -122,7 +135,40 @@ pub fn forward_spec(spec: &str, tls: bool) -> io::Result<(String, Target)> {
     if port == 0 {
         return Err(bad("the target needs a port"));
     }
-    Ok((listen, Target { host, port, tls }))
+    Ok((listen, Target { host, port, tls, ip: None }))
+}
+
+/// Reads a SOCKS address: its type, the address and the port.
+async fn socks_target(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Target> {
+    let host = match r.read_u8().await? {
+        1 => Ipv4Addr::from(r.read_u32().await?).to_string(),
+        4 => Ipv6Addr::from(r.read_u128().await?).to_string(),
+        3 => {
+            let mut name = vec![0; r.read_u8().await?.into()];
+            r.read_exact(&mut name).await?;
+            let name = String::from_utf8(name).ok().filter(|n| !n.is_empty() && !n.contains(char::is_control));
+            name.ok_or_else(|| bad("bad SOCKS host name"))?
+        }
+        _ => return Err(bad("unknown SOCKS address type")),
+    };
+    Ok(Target { host, port: r.read_u16().await?, tls: false, ip: None })
+}
+
+/// The start of a SOCKS reply (version, status) or datagram (two zeros), up to and including the address.
+fn socks_head(start: [u8; 2], addr: SocketAddr) -> Vec<u8> {
+    let mut out = vec![start[0], start[1], 0];
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => {
+            out.push(1);
+            out.extend(ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            out.push(4);
+            out.extend(ip.octets());
+        }
+    }
+    out.extend(addr.port().to_be_bytes());
+    out
 }
 
 /// Accepts any server certificate, for test targets with self-signed ones (`--insecure`).
@@ -210,7 +256,7 @@ fn to_origin(head: &Head) -> Option<(Target, Head, String)> {
             out.extend(line);
         }
     }
-    Some((Target { host, port, tls: false }, Head(out), path))
+    Some((Target { host, port, tls: false, ip: None }, Head(out), path))
 }
 
 /// Forwards the response. Returns whether both connections can be used again.
@@ -279,7 +325,7 @@ impl Proxy {
         let udp = matches!(mode, Mode::Udp(_));
         let to = |t: &Target| format!("{}:{}", t.host, t.port);
         let what = match &mode {
-            Mode::Http => "HTTP/HTTPS proxy".to_string(),
+            Mode::Http => "HTTP, HTTPS and SOCKS5 proxy".to_string(),
             Mode::Tcp(t) => format!("TCP -> {}", to(t)),
             Mode::Tls(t) => format!("TLS -> {}", to(t)),
             Mode::Udp(t) => format!("UDP -> {}", to(t)),
@@ -290,7 +336,7 @@ impl Proxy {
             let socket = std::net::UdpSocket::bind(addr)?;
             socket.set_nonblocking(true)?;
             let socket = UdpSocket::from_std(socket)?;
-            (socket.local_addr()?, tokio::spawn(me.udp(Arc::new(socket), target)))
+            (socket.local_addr()?, tokio::spawn(me.udp(Arc::new(socket), Route::Fixed(target))))
         } else {
             let listener = std::net::TcpListener::bind(addr)?;
             listener.set_nonblocking(true)?;
@@ -340,14 +386,17 @@ impl Proxy {
     }
 
     /// Connects, including the TLS handshake, within 10 seconds.
-    async fn connect(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<(Io, Option<Vec<u8>>)> {
+    async fn connect(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<Connected> {
         timeout(Duration::from_secs(10), self.dial(t, alpn))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection timed out"))?
     }
 
-    async fn dial(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<(Io, Option<Vec<u8>>)> {
-        let tcp = TcpStream::connect((t.host.as_str(), t.port)).await?;
+    async fn dial(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<Connected> {
+        let tcp = match t.ip {
+            Some(ip) => TcpStream::connect((ip, t.port)).await?,
+            None => TcpStream::connect((t.host.as_str(), t.port)).await?,
+        };
         let peer = tcp.peer_addr()?;
         let is_self =
             self.listening.lock().unwrap().iter().any(|l| {
@@ -376,8 +425,13 @@ impl Proxy {
 
     /// Passes bytes through to the target and records them, whatever the protocol.
     async fn raw(&self, client: Io, t: Target, kind: &str, alpn: Vec<Vec<u8>>) -> io::Result<()> {
+        let server = self.connect(&t, alpn).await;
+        self.join(client, server, t, kind).await
+    }
+
+    async fn join(&self, client: Io, server: io::Result<Connected>, t: Target, kind: &str) -> io::Result<()> {
         let (mut flow, up, down) = self.stream_flow(kind, &t, String::new())?;
-        match self.connect(&t, alpn).await {
+        match server {
             Ok((server, chosen)) => {
                 flow.note = chosen.map(|p| String::from_utf8_lossy(&p).into_owned()).unwrap_or_default();
                 self.store.add(flow);
@@ -388,6 +442,28 @@ impl Proxy {
                 self.store.add(flow);
                 Err(e)
             }
+        }
+    }
+
+    /// In SSH, SMTP or MySQL the server speaks first. If the client stays silent, connects to see which side does.
+    /// Returns the server's connection if it spoke, closed or could not be reached before the client sent anything.
+    async fn server_first(
+        &self,
+        client: &mut (impl AsyncBufRead + Unpin),
+        t: &Target,
+    ) -> Option<io::Result<Connected>> {
+        if timeout(Duration::from_millis(300), client.fill_buf()).await.is_ok() {
+            return None;
+        }
+        let server = async {
+            let mut server = BufReader::new(self.connect(t, Vec::new()).await?.0);
+            server.fill_buf().await?;
+            Ok((Box::new(server) as Io, None))
+        };
+        tokio::select! {
+            biased;
+            _ = client.fill_buf() => None,
+            server = server => Some(server),
         }
     }
 
@@ -405,9 +481,20 @@ impl Proxy {
         };
         let as_http = http && (alpn.is_empty() || alpn.iter().any(|p| p == b"http/1.1"));
         t.tls = true;
+        if http
+            && name != t.host
+            && let Ok(ip) = t.host.parse()
+        {
+            // The client looked the name up itself. The server still has to be asked for it by name.
+            t.ip = Some(ip);
+            t.host = name.clone();
+        }
         if as_http {
             let stream = start.into_stream(self.ca.server_config(&name)?).await.map_err(untrusted)?;
             let mut stream = BufReader::new(stream);
+            if let Some(server) = self.server_first(&mut stream, &t).await {
+                return self.join(Box::new(stream), server, t, "tls").await;
+            }
             return match stream.fill_buf().await?.first() {
                 None => Ok(()),
                 Some(b'A'..=b'Z') => self.serve(Box::new(stream), Some(t), None).await,
@@ -433,17 +520,73 @@ impl Proxy {
     }
 
     /// A new connection on the HTTP proxy port.
-    async fn client(&self, tcp: TcpStream) -> io::Result<()> {
+    async fn client(self: &Arc<Self>, tcp: TcpStream) -> io::Result<()> {
         tcp.set_nodelay(true)?;
         let mut client = BufReader::new(tcp);
+        if client.fill_buf().await?.first() == Some(&5) {
+            return self.socks(client).await;
+        }
         let Some(head) = read_head(&mut client).await? else { return Ok(()) };
         if head.method() != "CONNECT" {
             return self.serve(Box::new(client), None, Some(head)).await;
         }
         let (host, port) = authority(&head.target(), 443)?;
-        let t = Target { host, port, tls: false };
         client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
         client.flush().await?;
+        self.tunnel(client, Target { host, port, tls: false, ip: None }).await
+    }
+
+    /// SOCKS5 (RFC 1928) without authentication.
+    async fn socks(self: &Arc<Self>, mut client: BufReader<TcpStream>) -> io::Result<()> {
+        client.read_u8().await?;
+        let mut methods = vec![0; client.read_u8().await?.into()];
+        client.read_exact(&mut methods).await?;
+        if !methods.contains(&0) {
+            client.write_all(&[5, 0xff]).await?;
+            return Err(bad("a SOCKS client did not offer to connect without a password"));
+        }
+        client.write_all(&[5, 0]).await?;
+        let mut request = [0; 3];
+        client.read_exact(&mut request).await?;
+        let nowhere = SocketAddr::from(([0, 0, 0, 0], 0));
+        let target = match socks_target(&mut client).await {
+            Ok(t) => t,
+            Err(e) => {
+                client.write_all(&socks_head([5, 8], nowhere)).await?;
+                return Err(e);
+            }
+        };
+        match request[1] {
+            1 => {
+                client.write_all(&socks_head([5, 0], nowhere)).await?;
+                self.tunnel(client, target).await
+            }
+            3 => {
+                let (mut local, mut from) = (client.get_ref().local_addr()?, client.get_ref().peer_addr()?);
+                local.set_port(0);
+                // The port the client says it will send from, or 0: then the first datagram decides.
+                from.set_port(target.port);
+                let socket = UdpSocket::bind(local).await?;
+                client.write_all(&socks_head([5, 0], socket.local_addr()?)).await?;
+                // The association lasts as long as this connection.
+                let mut sink = tokio::io::sink();
+                tokio::select! {
+                    () = self.clone().udp(Arc::new(socket), Route::Socks(from)) => Ok(()),
+                    end = tokio::io::copy(&mut client, &mut sink) => end.map(drop),
+                }
+            }
+            _ => {
+                client.write_all(&socks_head([5, 7], nowhere)).await?;
+                Err(bad("unsupported SOCKS command"))
+            }
+        }
+    }
+
+    /// After CONNECT or SOCKS: the client's first byte tells TLS, HTTP and other protocols apart.
+    async fn tunnel(&self, mut client: BufReader<TcpStream>, t: Target) -> io::Result<()> {
+        if let Some(server) = self.server_first(&mut client, &t).await {
+            return self.join(Box::new(client), server, t, "tcp").await;
+        }
         match client.fill_buf().await?.first() {
             None => Ok(()),
             Some(0x16) => self.tls(client, t, true).await,
@@ -489,8 +632,8 @@ impl Proxy {
         match head.target().as_str() {
             "/ca.pem" => reply(w, "200 OK", "application/x-x509-ca-cert", &self.ca.pem).await,
             t if t.starts_with('/') => {
-                let text =
-                    "SharkHook is running. Use this address as your HTTP and HTTPS proxy.\nCA certificate: /ca.pem\n";
+                let text = "SharkHook is running. Use this address as your HTTP, HTTPS or SOCKS5 proxy.\n\
+                            CA certificate: /ca.pem\n";
                 reply(w, "200 OK", "text/plain", text).await
             }
             _ => reply(w, "400 Bad Request", "text/plain", "Use http:// addresses, or CONNECT for https://.\n").await,
@@ -650,7 +793,7 @@ impl Proxy {
     /// Sends `request`, exactly as given, to the server of an earlier HTTP flow. Returns the new flow's id.
     pub async fn resend(&self, from: u64, request: Vec<u8>) -> io::Result<u64> {
         let old = self.store.get(from).filter(Flow::is_http).ok_or_else(|| bad("only HTTP flows can be resent"))?;
-        let target = Target { host: old.host.clone(), port: old.port, tls: old.kind == "https" };
+        let target = Target { host: old.host.clone(), port: old.port, tls: old.kind == "https", ip: None };
         let (server, _) = self.connect(&target, vec![b"http/1.1".to_vec()]).await?;
         let (mut r, mut w) = split(server);
         let (id, up, down) = self.store.new_flow()?;
@@ -677,9 +820,9 @@ impl Proxy {
         Ok(id)
     }
 
-    /// Each client address gets its own socket to the target, closed after a minute of silence.
-    async fn udp(self: Arc<Self>, listener: Arc<UdpSocket>, target: Target) {
-        let mut sessions: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    /// Each client address and target get their own socket, closed after a minute of silence.
+    async fn udp(self: Arc<Self>, listener: Arc<UdpSocket>, mut route: Route) {
+        let mut sessions: HashMap<(SocketAddr, Target), mpsc::Sender<Vec<u8>>> = HashMap::new();
         let mut buf = vec![0; 65536];
         loop {
             // Windows reports an unreachable peer as a receive error; keep serving the others.
@@ -687,22 +830,39 @@ impl Proxy {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             };
+            let mut data = &buf[..n];
+            let target = match &mut route {
+                Route::Fixed(t) => t.clone(),
+                Route::Socks(client) => {
+                    let known = from.ip() == client.ip() && (client.port() == 0 || from.port() == client.port());
+                    // Two reserved bytes, then the fragment number: fragments are dropped.
+                    if !known || data.len() < 3 || data[2] != 0 {
+                        continue;
+                    }
+                    data = &data[3..];
+                    let Ok(target) = socks_target(&mut data).await else { continue };
+                    *client = from;
+                    target
+                }
+            };
+            let socks = matches!(route, Route::Socks(_));
+            let key = (from, target);
             sessions.retain(|_, tx| !tx.is_closed());
-            if !sessions.contains_key(&from) {
+            if !sessions.contains_key(&key) {
                 if sessions.len() >= 512 {
                     continue;
                 }
                 let (tx, rx) = mpsc::channel(64);
-                sessions.insert(from, tx);
-                let (me, listener, target) = (self.clone(), listener.clone(), target.clone());
+                sessions.insert(key.clone(), tx);
+                let (me, listener, target) = (self.clone(), listener.clone(), key.1.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = me.udp_session(listener, from, target, rx).await {
+                    if let Err(e) = me.udp_session(listener, from, target, rx, socks).await {
                         eprintln!("sharkhook: udp: {e}");
                     }
                 });
             }
-            if let Some(tx) = sessions.get(&from) {
-                let _ = tx.try_send(buf[..n].to_vec());
+            if let Some(tx) = sessions.get(&key) {
+                let _ = tx.try_send(data.to_vec());
             }
         }
     }
@@ -713,6 +873,7 @@ impl Proxy {
         client: SocketAddr,
         target: Target,
         mut packets: mpsc::Receiver<Vec<u8>>,
+        socks: bool,
     ) -> io::Result<()> {
         let server = tokio::net::lookup_host((target.host.as_str(), target.port))
             .await?
@@ -722,6 +883,7 @@ impl Proxy {
         socket.connect(server).await?;
         let (flow, up, down) = self.stream_flow("udp", &target, String::new())?;
         self.store.add(flow);
+        let head = if socks { socks_head([0, 0], server) } else { Vec::new() };
         let mut buf = vec![0; 65536];
         loop {
             tokio::select! {
@@ -733,7 +895,7 @@ impl Proxy {
                 got = socket.recv(&mut buf) => {
                     let n = got?;
                     down.write(&buf[..n])?;
-                    listener.send_to(&buf[..n], client).await?;
+                    listener.send_to(&[&head, &buf[..n]].concat(), client).await?;
                 }
                 () = tokio::time::sleep(Duration::from_secs(60)) => return Ok(()),
             }

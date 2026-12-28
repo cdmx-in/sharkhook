@@ -8,7 +8,8 @@ with a window and a command line.
 ## What it does
 
 - **HTTP and HTTPS proxy** on `127.0.0.1:8080`. Requests and responses are kept byte for byte.
-- **TCP, TLS and UDP forwarders** for any other protocol. TLS is decrypted in the middle.
+- **SOCKS5** on the same port, for TCP and UDP to any number of servers.
+- **TCP, TLS and UDP forwarders** for apps without proxy settings. TLS is decrypted in the middle.
 - **Decoders** with a field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames,
   gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, JSON, form data, gzip, deflate, Brotli and Zstandard.
 - **Hold** a request, edit it, then forward or drop it. **Resend** a captured request with changes.
@@ -22,7 +23,21 @@ Edge with its own profile, already set to use SharkHook. Nothing is installed on
 For another app, set its HTTP and HTTPS proxy to `127.0.0.1:8080` and make it trust the certificate printed by
 `sharkhook ca` (also at `http://127.0.0.1:8080/ca.pem`).
 
-For other protocols, add a forwarder and point the app at its local port:
+### SOCKS5
+
+The same address is also a SOCKS5 proxy without a password, for apps that speak something other than HTTP:
+
+```sh
+curl --socks5-hostname 127.0.0.1:8080 --cacert "$(sharkhook ca)" https://example.com/
+```
+
+TLS is decrypted and HTTP is read as usual; everything else is recorded as a stream. UDP (`UDP ASSOCIATE`) works
+too: each server a client talks to becomes one flow. Let the app send host names (`socks5h`) if it can. If it
+connects by address, flows show the name from the TLS handshake, or the address when there is none.
+
+### Forwarders
+
+For an app without proxy settings, add a forwarder and point the app at its local port:
 
 ```sh
 sharkhook run --tcp 9000=db.internal:5432 --udp 5300=10.0.0.1:53 --tls 8443=broker.example:8883
@@ -50,7 +65,10 @@ remove the certificate from your trust store when you are done with it.
 - The HTTP proxy speaks HTTP/1.1. HTTP/2 clients that cannot fall back (gRPC) are passed through as a stream and
   decoded frame by frame; their headers stay compressed (open the `.pcap` in Wireshark to read them).
 - Held requests are HTTP only. Uploads sent in chunks are forwarded without being held.
-- No SOCKS or transparent mode yet: other protocols need a forwarder per target.
+- No transparent mode: an app without proxy settings needs a forwarder per target.
+- SOCKS5 has no passwords, no `BIND` and no fragmented datagrams, and it answers "connected" before it has reached
+  the server. If neither side sends anything for 0.3 seconds, SharkHook connects to see whether the server speaks
+  first; when the client then does, that connection is dropped and a new one is made.
 - Server certificates are checked; `--insecure` turns that off for test servers.
 - Each flow keeps the first 16 MiB.
 - Linux needs glibc 2.34 or newer. The Windows program is not code-signed, so SmartScreen will warn.
