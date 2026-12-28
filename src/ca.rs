@@ -54,11 +54,8 @@ impl Ca {
         let (key_path, path) = (home.join("ca.key"), home.join("ca.pem"));
         if !key_path.exists() {
             let key = KeyPair::generate().map_err(other)?;
-            let mut open = fs::OpenOptions::new();
-            open.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-            open.open(&key_path)?.write_all(key.serialize_pem().as_bytes())?;
+            let mut file = crate::store::private_file().write(true).create_new(true).open(&key_path)?;
+            file.write_all(key.serialize_pem().as_bytes())?;
             let _ = fs::remove_file(&path);
         }
         let key = KeyPair::from_pem(&fs::read_to_string(&key_path)?).map_err(other)?;
