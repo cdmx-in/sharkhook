@@ -1,6 +1,6 @@
 [package]
 name = "sharkhook"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 publish = false
 
@@ -19,6 +19,9 @@ webpki-roots = "1.0.12"
 # Already in the build through tokio; reads where a redirected connection was going.
 [target.'cfg(target_os = "linux")'.dependencies]
 socket2 = { version = "0.6.7", features = ["all"] }
+
+[build-dependencies]
+flate2 = "1.2.0"
 
 [lints.rust]
 unsafe_code = "deny"

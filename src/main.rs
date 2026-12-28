@@ -38,6 +38,7 @@ const HELP: &str = "SharkHook shows you what an app sends and receives, and lets
   sharkhook android             Record the web traffic of an Android device connected with USB debugging
   sharkhook android --off       Put a device back after a crash or an unplugged cable
   sharkhook run                 Record without a window, until you press Ctrl-C
+  sharkhook licenses            Print the licences of what is inside
 
 Look at what was recorded:
   sharkhook list [TEXT]         List the flows, or only those that contain TEXT
@@ -181,6 +182,10 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
     let word = o.words.first().map(String::as_str).unwrap_or_default().to_string();
     match word.as_str() {
         "help" => writeln!(out, "{HELP}")?,
+        "licenses" | "licences" => {
+            let packed: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/notices.gz"));
+            io::copy(&mut flate2::read::GzDecoder::new(packed), &mut out)?;
+        }
         "ca" => writeln!(out, "{}", ca::Ca::load_or_create(&home()?)?.path.display())?,
         "" => {
             let proxy = open_proxy(&o)?;
