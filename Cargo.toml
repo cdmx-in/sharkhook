@@ -2,8 +2,15 @@
 name = "sharkhook"
 version = "0.2.1"
 edition = "2024"
-publish = false
 license = "Apache-2.0"
+description = "See, decode, hold and resend the network traffic of apps you are testing"
+repository = "https://github.com/cdmx-in/sharkhook"
+homepage = "https://cdmx.in"
+readme = "README.md"
+keywords = ["proxy", "https", "socks5", "protobuf", "pcap"]
+categories = ["development-tools::debugging", "network-programming", "command-line-utilities"]
+# The README's pictures are read from the repository.
+exclude = ["docs/", ".gitignore"]
 
 [dependencies]
 brotli-decompressor = "6.4.2"

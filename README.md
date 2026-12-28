@@ -58,6 +58,12 @@ There is nothing to install.
 
 The commands below call the program `sharkhook`: rename the file, or type its full name.
 
+With Rust and a C compiler you can also build it yourself, from [crates.io](https://crates.io/crates/sharkhook):
+
+```sh
+cargo install sharkhook --locked
+```
+
 ## <img src="docs/art/start.svg" width="24" height="24" alt="" align="top"> Start
 
 1. Run `sharkhook` to open the window.
