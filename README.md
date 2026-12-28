@@ -78,7 +78,7 @@ user folder.
   one with `--project`.
 - At most 100 requests are held at a time, and requests over 256 KiB can be held but not edited.
 - When the proxy listens beyond this machine, clients elsewhere can use it, but not to reach services on this machine.
-- Linux needs glibc 2.34 or newer. The Windows program is not code-signed, so SmartScreen will warn.
+- Linux needs glibc 2.34 or newer. Under X11 the window also needs `libxkbcommon-x11`. The Windows program is not code-signed, so SmartScreen will warn.
 
 ## Build
 

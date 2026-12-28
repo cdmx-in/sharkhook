@@ -34,6 +34,8 @@ use crate::{
     wire::{Body, Head, bad, framing, read_head, relay},
 };
 
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
+
 /// Larger request bodies are forwarded without being held.
 const MAX_HELD: u64 = 8 * 1024 * 1024;
 /// Requests past this many are forwarded without being held: held ones are in memory.

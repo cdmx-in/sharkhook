@@ -958,11 +958,36 @@ fn websocket(data: &[u8], mut pos: usize) -> Vec<Node> {
     let mut nodes = Vec::new();
     let mut z = flate2::Decompress::new(false);
     let mut decoded = 0;
+    // The data message being put together: browsers split large ones into several frames.
+    let (mut message, mut begin, mut opening, mut frames) = (Vec::new(), pos, 0, 0);
+    let mut show = |range: Range<usize>, first: u8, frames: usize, wire: Vec<u8>, note: &str| {
+        let kind = match first & 0x0f {
+            0 => "continuation",
+            1 => "text",
+            2 => "binary",
+            8 => "close",
+            9 => "ping",
+            10 => "pong",
+            _ => "reserved",
+        };
+        let mut label = format!("WebSocket {kind}, {} bytes", wire.len());
+        let mut payload = wire;
+        if first & 0x40 != 0 {
+            payload = inflate(&mut z, &payload).unwrap_or(payload);
+            label += &format!(", {} decompressed", payload.len());
+        }
+        if frames > 1 {
+            label += &format!(", in {frames} frames");
+        }
+        let mut children = content(&payload, "");
+        without_ranges(&mut children);
+        (payload.len(), Node::new(label + note, range).with(children))
+    };
     let mut left = MAX_NODES;
     while pos < data.len() {
         if left == 0 || decoded >= MAX_DECODED {
             nodes.push(Node::note("(more is not shown)"));
-            break;
+            return nodes;
         }
         left -= 1;
         let start = pos;
@@ -986,26 +1011,31 @@ fn websocket(data: &[u8], mut pos: usize) -> Vec<Node> {
         }
         let Some(end) = usize::try_from(len).ok().and_then(|n| pos.checked_add(n)) else { break };
         let Some(payload) = data.get(pos..end) else { break };
-        let mut payload: Vec<u8> = payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]).collect();
+        let payload = payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]);
         pos = end;
-        // ponytail: a compressed message split into several frames is not reassembled.
-        if first & 0x40 != 0 {
-            payload = inflate(&mut z, &payload).unwrap_or(payload);
-        }
-        decoded += payload.len();
-        let kind = match first & 0x0f {
-            0 => "continuation",
-            1 => "text",
-            2 => "binary",
-            8 => "close",
-            9 => "ping",
-            10 => "pong",
-            _ => "reserved",
+        let (size, mut node) = if first & 0x08 != 0 {
+            // Control frames may come between the frames of a message.
+            show(start..pos, first, 1, payload.collect(), "")
+        } else {
+            if first & 0x0f != 0 || frames == 0 {
+                (begin, opening, frames) = (start, first, 0);
+                message.clear();
+            }
+            message.extend(payload);
+            frames += 1;
+            if first & 0x80 == 0 {
+                continue;
+            }
+            show(begin..pos, opening, std::mem::take(&mut frames), std::mem::take(&mut message), "")
         };
-        let mut children = content(&payload, "");
-        trim(&mut children, &mut left);
-        without_ranges(&mut children);
-        nodes.push(Node::new(format!("WebSocket {kind}, {len} bytes"), start..pos).with(children));
+        decoded += size;
+        trim(&mut node.children, &mut left);
+        nodes.push(node);
+    }
+    if frames > 0 {
+        let (_, mut node) = show(begin..pos, opening, frames, message, " (unfinished)");
+        trim(&mut node.children, &mut left);
+        nodes.push(node);
     }
     nodes
 }
@@ -1174,6 +1204,29 @@ mod tests {
             let text: String = parts.iter().map(|p| p.title.clone() + &as_text(&p.nodes)).collect();
             assert!(text.contains("not shown"), "{kind}");
         }
+    }
+
+    #[test]
+    fn split_websocket_messages_are_joined_and_the_next_still_decodes() {
+        let mut z = flate2::Compress::new(flate2::Compression::default(), false);
+        let mut deflate = |text: &str| {
+            let mut out = Vec::with_capacity(4096);
+            z.compress_vec(text.as_bytes(), &mut out, flate2::FlushCompress::Sync).unwrap();
+            out.truncate(out.len() - 4);
+            out
+        };
+        let frame = |first: u8, data: &[u8]| [&[first, data.len() as u8], data].concat();
+        let (one, two, three) = (deflate("hello shark"), deflate("hello shark, hello hook"), deflate("hello shark"));
+        let mut data = frame(0xc1, &one);
+        data.extend(
+            [frame(0x41, &two[..3]), frame(0x89, b"hi"), frame(0, &two[3..5]), frame(0x80, &two[5..])].concat(),
+        );
+        data.extend(frame(0xc1, &three));
+        data.extend(frame(0x01, b"cut"));
+        let out = as_text(&websocket(&data, 0));
+        assert_eq!(out.matches("\n  hello shark\n").count(), 2, "{out}");
+        assert!(out.contains(", 23 decompressed, in 3 frames\n  hello shark, hello hook\n"), "{out}");
+        assert!(out.contains("ping, 2 bytes\n  hi\n") && out.contains("(unfinished)\n  cut\n"), "{out}");
     }
 
     #[test]
