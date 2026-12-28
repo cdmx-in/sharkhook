@@ -319,6 +319,22 @@ async fn socks_connect_reads_http_tls_and_raw_bytes() {
     exchange(&mut s, b"\x00\x01ping", b"\x00\x02pong").await;
     assert_eq!(seen(&mut raw_rx).await, b"\x00\x01ping");
 
+    // These start with a capital letter too, but are not HTTP/1. A method nobody has heard of is.
+    let hello = b"SSH-2.0-client\r\n";
+    let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    for bytes in [&hello[..], preface] {
+        let (port, mut rx) = server(vec![(bytes.to_vec(), b"ok".to_vec())], false).await;
+        let (mut s, _) = socks(&w.addrs[0], 1, LOCAL, port).await;
+        exchange(&mut s, bytes, b"ok").await;
+        assert_eq!(seen(&mut rx).await, bytes);
+        assert!(cli(&w, &["list", &format!("tcp://127.0.0.1:{port}")]).1.lines().count() == 1);
+    }
+    let odd = b"BREW /pot HTTP/1.1\r\nHost: h\r\n\r\n";
+    let (port, _rx) = server(vec![(odd.to_vec(), OK.to_vec())], false).await;
+    let (mut s, _) = socks(&w.addrs[0], 1, LOCAL, port).await;
+    exchange(&mut s, odd, OK).await;
+    assert!(cli(&w, &["list", "BREW"]).1.contains("/pot"));
+
     let (_, list) = cli(&w, &["list"]);
     for url in [
         format!("http://127.0.0.1:{http}/socks"),

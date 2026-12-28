@@ -226,6 +226,14 @@ async fn reply(w: &mut (impl AsyncWrite + Unpin), status: &str, kind: &str, body
     w.flush().await
 }
 
+/// Whether the first bytes in a tunnel are HTTP/1. SSH, HTTP/2 and others also start with a capital letter.
+fn looks_http(start: &[u8]) -> bool {
+    let methods = ["GET ", "HEAD ", "POST ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ", "TRACE ", "CONNECT "];
+    let line = start.split(|&b| b == b'\n').next().unwrap_or_default();
+    methods.iter().any(|m| start.starts_with(m.as_bytes()) || m.as_bytes().starts_with(start))
+        || line.windows(7).any(|w| w == b" HTTP/1")
+}
+
 /// Turns a proxy-style request (`GET http://host/path`) into what the server expects.
 /// Only the request line changes, and headers meant for the proxy are removed.
 fn to_origin(head: &Head) -> Option<(Target, Head, String)> {
@@ -495,10 +503,10 @@ impl Proxy {
             if let Some(server) = self.server_first(&mut stream, &t).await {
                 return self.join(Box::new(stream), server, t, "tls").await;
             }
-            return match stream.fill_buf().await?.first() {
-                None => Ok(()),
-                Some(b'A'..=b'Z') => self.serve(Box::new(stream), Some(t), None).await,
-                Some(_) => self.raw(Box::new(stream), t, "tls", Vec::new()).await,
+            return match stream.fill_buf().await? {
+                [] => Ok(()),
+                start if looks_http(start) => self.serve(Box::new(stream), Some(t), None).await,
+                _ => self.raw(Box::new(stream), t, "tls", Vec::new()).await,
             };
         }
         // Ask the server first, so the client is offered what the server really speaks.
@@ -587,11 +595,11 @@ impl Proxy {
         if let Some(server) = self.server_first(&mut client, &t).await {
             return self.join(Box::new(client), server, t, "tcp").await;
         }
-        match client.fill_buf().await?.first() {
-            None => Ok(()),
-            Some(0x16) => self.tls(client, t, true).await,
-            Some(b'A'..=b'Z') => self.serve(Box::new(client), Some(t), None).await,
-            Some(_) => self.raw(Box::new(client), t, "tcp", Vec::new()).await,
+        match client.fill_buf().await? {
+            [] => Ok(()),
+            [0x16, ..] => self.tls(client, t, true).await,
+            start if looks_http(start) => self.serve(Box::new(client), Some(t), None).await,
+            _ => self.raw(Box::new(client), t, "tcp", Vec::new()).await,
         }
     }
 
