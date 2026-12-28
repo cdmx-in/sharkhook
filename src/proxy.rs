@@ -1,7 +1,7 @@
-//! The listeners: HTTP and HTTPS proxy, TCP, TLS and UDP forwarders.
+//! The listeners: HTTP and HTTPS proxy, TCP, TLS and UDP forwarders. Transparent ones start in `transparent`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::{Arc, Mutex},
@@ -19,7 +19,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::{
-    LazyConfigAcceptor, TlsConnector,
+    LazyConfigAcceptor, StartHandshake, TlsConnector,
     rustls::{
         self, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
         client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -30,7 +30,9 @@ use tokio_rustls::{
 
 use crate::{
     ca::Ca,
+    dns::Names,
     store::{Flow, Rec, Store, warn},
+    transparent::{self, canonical},
     wire::{Body, Head, bad, framing, read_head, relay},
 };
 
@@ -42,17 +44,19 @@ const MAX_HELD: u64 = 8 * 1024 * 1024;
 const MAX_WAITING: usize = 100;
 /// How long to wait for what the other side still has to say after one side is gone.
 const LINGER: Duration = Duration::from_secs(2);
+/// How long a client may stay silent before we ask whether the server speaks first.
+pub const QUIET: Duration = Duration::from_millis(300);
 
 tokio::task_local! {
     /// Set when the client is not on this machine.
-    static REMOTE: bool;
+    pub static REMOTE: bool;
 }
 
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
-type Io = Box<dyn Duplex>;
+pub type Io = Box<dyn Duplex>;
 /// A connection to a server and the protocol (ALPN) it chose.
-type Connected = (Io, Option<Vec<u8>>);
+pub type Connected = (Io, Option<Vec<u8>>);
 type Reader = BufReader<ReadHalf<Io>>;
 type Writer = WriteHalf<Io>;
 
@@ -67,7 +71,7 @@ pub struct Target {
     pub port: u16,
     pub tls: bool,
     /// Where to connect, when the client looked `host` up itself.
-    ip: Option<IpAddr>,
+    pub ip: Option<IpAddr>,
 }
 
 pub enum Mode {
@@ -76,6 +80,12 @@ pub enum Mode {
     /// Decrypts the client's TLS and opens a new TLS connection to the target.
     Tls(Target),
     Udp(Target),
+    /// The client says where it was going. The target fills in what it leaves out.
+    Transparent(Target),
+    /// Answers DNS queries.
+    Dns {
+        udp: bool,
+    },
 }
 
 /// Where datagrams go: all to one place, or where each says, from one SOCKS client.
@@ -113,6 +123,9 @@ pub struct Proxy {
     pub ca: Ca,
     pub intercept: Mutex<Intercept>,
     pub listening: Mutex<Vec<Listening>>,
+    pub names: Names,
+    /// Our newest connections, from and to: a firewall rule may send them back to us.
+    dialed: Mutex<VecDeque<(SocketAddr, SocketAddr)>>,
     tls_config: ClientConfig,
 }
 
@@ -138,15 +151,19 @@ pub fn authority(s: &str, default_port: u16) -> io::Result<(String, u16)> {
     Ok((host.to_string(), port))
 }
 
+/// A port alone means on this machine only.
+pub fn listen_addr(s: &str) -> String {
+    if s.contains(':') { s.to_string() } else { format!("127.0.0.1:{s}") }
+}
+
 /// `8000=host:80` or `0.0.0.0:8000=host:80`.
 pub fn forward_spec(spec: &str, tls: bool) -> io::Result<(String, Target)> {
     let (listen, target) = spec.split_once('=').ok_or_else(|| bad("expected LISTEN=HOST:PORT"))?;
-    let listen = if listen.contains(':') { listen.to_string() } else { format!("127.0.0.1:{listen}") };
     let (host, port) = authority(target, 0)?;
     if port == 0 {
         return Err(bad("the target needs a port"));
     }
-    Ok((listen, Target { host, port, tls, ip: None }))
+    Ok((listen_addr(listen), Target { host, port, tls, ip: None }))
 }
 
 /// Reads a SOCKS address: its type, the address and the port.
@@ -238,7 +255,7 @@ async fn reply(w: &mut (impl AsyncWrite + Unpin), status: &str, kind: &str, body
 }
 
 /// Whether the first bytes in a tunnel are HTTP/1. SSH, HTTP/2 and others also start with a capital letter.
-fn looks_http(start: &[u8]) -> bool {
+pub fn looks_http(start: &[u8]) -> bool {
     let methods = ["GET ", "HEAD ", "POST ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ", "TRACE ", "CONNECT "];
     let line = start.split(|&b| b == b'\n').next().unwrap_or_default();
     methods.iter().any(|m| start.starts_with(m.as_bytes()) || m.as_bytes().starts_with(start))
@@ -351,27 +368,43 @@ impl Proxy {
             let algorithms = crypto::ring::default_provider().signature_verification_algorithms;
             tls_config.dangerous().set_certificate_verifier(Arc::new(AcceptAny(algorithms)));
         }
-        Proxy { store, ca, intercept: Mutex::default(), listening: Mutex::default(), tls_config }
+        Proxy {
+            store,
+            ca,
+            intercept: Mutex::default(),
+            listening: Mutex::default(),
+            names: Names::default(),
+            dialed: Mutex::default(),
+            tls_config,
+        }
     }
 
     /// Binds now, so errors reach the caller, then serves in the background.
     /// Must be called inside the tokio runtime.
     pub fn listen(self: &Arc<Self>, addr: &str, mode: Mode) -> io::Result<SocketAddr> {
-        let udp = matches!(mode, Mode::Udp(_));
+        let udp = matches!(mode, Mode::Udp(_) | Mode::Dns { udp: true });
         let to = |t: &Target| format!("{}:{}", t.host, t.port);
         let what = match &mode {
             Mode::Http => "HTTP, HTTPS and SOCKS5 proxy".to_string(),
             Mode::Tcp(t) => format!("TCP -> {}", to(t)),
             Mode::Tls(t) => format!("TLS -> {}", to(t)),
             Mode::Udp(t) => format!("UDP -> {}", to(t)),
+            Mode::Transparent(t) if t.host.is_empty() => "transparent".to_string(),
+            Mode::Transparent(t) => format!("transparent, else {}", to(t)),
+            Mode::Dns { udp } => format!("DNS over {}", if *udp { "UDP" } else { "TCP" }),
         };
         let addr = addr.to_socket_addrs()?.next().ok_or_else(|| bad("cannot resolve listen address"))?;
         let me = self.clone();
-        let (local, task) = if let Mode::Udp(target) = mode {
+        let (local, task) = if udp {
             let socket = std::net::UdpSocket::bind(addr)?;
             socket.set_nonblocking(true)?;
             let socket = UdpSocket::from_std(socket)?;
-            (socket.local_addr()?, tokio::spawn(me.udp(Arc::new(socket), Route::Fixed(target))))
+            let local = socket.local_addr()?;
+            let task = match mode {
+                Mode::Udp(target) => tokio::spawn(me.udp(Arc::new(socket), Route::Fixed(target))),
+                _ => tokio::spawn(me.dns_udp(socket)),
+            };
+            (local, task)
         } else {
             let listener = std::net::TcpListener::bind(addr)?;
             listener.set_nonblocking(true)?;
@@ -405,12 +438,15 @@ impl Proxy {
                 Ok((tcp, from)) => {
                     let (me, mode) = (self.clone(), mode.clone());
                     // A forwarder's target was chosen by the user; a proxy's by the client.
-                    let remote = matches!(*mode, Mode::Http) && !from.ip().to_canonical().is_loopback();
+                    let remote =
+                        matches!(*mode, Mode::Http | Mode::Transparent(_)) && !from.ip().to_canonical().is_loopback();
                     tokio::spawn(REMOTE.scope(remote, async move {
                         let done = match &*mode {
                             Mode::Http => me.client(tcp).await,
                             Mode::Tcp(t) => me.raw(Box::new(tcp), t.clone(), "tcp", Vec::new()).await,
                             Mode::Tls(t) => me.tls(BufReader::new(tcp), t.clone(), false).await,
+                            Mode::Transparent(t) => transparent::serve(&me, tcp, from, t).await,
+                            Mode::Dns { .. } => me.dns_tcp(tcp).await,
                             Mode::Udp(_) => Ok(()),
                         };
                         if let Err(e) = done
@@ -435,18 +471,33 @@ impl Proxy {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection timed out"))?
     }
 
-    async fn dial(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<Connected> {
-        let tcp = match t.ip {
-            Some(ip) => TcpStream::connect((ip, t.port)).await?,
-            None => TcpStream::connect((t.host.as_str(), t.port)).await?,
+    /// Fails when `peer`, reached from `local`, is one of our own listeners: that would never end.
+    pub fn not_ourselves(&self, local: SocketAddr, peer: SocketAddr, udp: bool) -> io::Result<()> {
+        let (local, peer) = (canonical(local).ip(), canonical(peer));
+        let ours = |l: &Listening| {
+            let on = canonical(l.addr);
+            let everywhere = on.ip().is_unspecified() && (peer.ip().is_loopback() || peer.ip() == local);
+            l.udp == udp && on.port() == peer.port() && (on.ip() == peer.ip() || everywhere)
         };
-        let peer = tcp.peer_addr()?;
-        let is_self =
-            self.listening.lock().unwrap().iter().any(|l| {
-                !l.udp && l.addr.port() == peer.port() && (peer.ip().is_loopback() || peer.ip() == l.addr.ip())
-            });
-        if is_self {
-            return Err(bad("that address is SharkHook itself"));
+        if self.listening.lock().unwrap().iter().any(ours) {
+            return Err(bad("that address is SharkHook itself; give the real one with --resolve or --resolver"));
+        }
+        Ok(())
+    }
+
+    /// Whether we made the connection `from` -> `to`.
+    pub fn dialed(&self, from: SocketAddr, to: SocketAddr) -> bool {
+        self.dialed.lock().unwrap().contains(&(from, to))
+    }
+
+    async fn dial(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<Connected> {
+        let tcp = TcpStream::connect(&self.resolve(t).await?[..]).await?;
+        let (local, peer) = (tcp.local_addr()?, tcp.peer_addr()?);
+        self.not_ourselves(local, peer, false)?;
+        {
+            let mut dialed = self.dialed.lock().unwrap();
+            dialed.truncate(1023);
+            dialed.push_front((canonical(local), canonical(peer)));
         }
         if peer.ip().to_canonical().is_loopback() && REMOTE.try_with(|r| *r).unwrap_or(false) {
             return Err(bad("clients on other machines cannot reach services on this one"));
@@ -463,19 +514,19 @@ impl Proxy {
         Ok((Box::new(tls), chosen))
     }
 
-    fn stream_flow(&self, kind: &str, t: &Target, note: String) -> io::Result<(Flow, Rec, Rec)> {
+    pub fn stream_flow(&self, kind: &str, t: &Target, note: String) -> io::Result<(Flow, Rec, Rec)> {
         let (id, up, down) = self.store.new_flow()?;
         let flow = Flow { id, kind: kind.into(), host: t.host.clone(), port: t.port, note, ..Flow::default() };
         Ok((flow, up, down))
     }
 
     /// Passes bytes through to the target and records them, whatever the protocol.
-    async fn raw(&self, client: Io, t: Target, kind: &str, alpn: Vec<Vec<u8>>) -> io::Result<()> {
+    pub async fn raw(&self, client: Io, t: Target, kind: &str, alpn: Vec<Vec<u8>>) -> io::Result<()> {
         let server = self.connect(&t, alpn).await;
         self.join(client, server, t, kind).await
     }
 
-    async fn join(&self, client: Io, server: io::Result<Connected>, t: Target, kind: &str) -> io::Result<()> {
+    pub async fn join(&self, client: Io, server: io::Result<Connected>, t: Target, kind: &str) -> io::Result<()> {
         let (mut flow, up, down) = self.stream_flow(kind, &t, String::new())?;
         match server {
             Ok((server, chosen)) => {
@@ -498,9 +549,15 @@ impl Proxy {
         client: &mut (impl AsyncBufRead + Unpin),
         t: &Target,
     ) -> Option<io::Result<Connected>> {
-        if timeout(Duration::from_millis(300), client.fill_buf()).await.is_ok() {
-            return None;
-        }
+        if timeout(QUIET, client.fill_buf()).await.is_ok() { None } else { self.who_speaks(client, t).await }
+    }
+
+    /// The same, for a client that has been silent for a while.
+    pub async fn who_speaks(
+        &self,
+        client: &mut (impl AsyncBufRead + Unpin),
+        t: &Target,
+    ) -> Option<io::Result<Connected>> {
         let server = async {
             let mut server = BufReader::new(self.connect(t, Vec::new()).await?.0);
             server.fill_buf().await?;
@@ -515,10 +572,20 @@ impl Proxy {
 
     /// Decrypts a TLS client. HTTP/1.1 is read as HTTP when `http` is set; anything else
     /// (HTTP/2, gRPC, other protocols) is passed through and recorded as a stream.
-    async fn tls(&self, client: BufReader<TcpStream>, mut t: Target, http: bool) -> io::Result<()> {
-        // Without SNI the client connected by address: the CONNECT host, or our own forwarder port.
-        let address = if http { t.host.clone() } else { client.get_ref().local_addr()?.ip().to_string() };
+    async fn tls(&self, client: BufReader<TcpStream>, t: Target, http: bool) -> io::Result<()> {
         let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), client).await?;
+        self.handshake(start, t, http).await
+    }
+
+    /// The rest of `tls`, once the client's first message is in.
+    pub async fn handshake(
+        &self,
+        start: StartHandshake<BufReader<TcpStream>>,
+        mut t: Target,
+        http: bool,
+    ) -> io::Result<()> {
+        // Without SNI the client connected by address: the CONNECT host, or our own forwarder port.
+        let address = if http { t.host.clone() } else { start.io.get_ref().local_addr()?.ip().to_string() };
         let hello = start.client_hello();
         let name = hello.server_name().map(str::to_string).unwrap_or(address);
         let alpn: Vec<Vec<u8>> = hello.alpn().map(|a| a.map(<[u8]>::to_vec).collect()).unwrap_or_default();
@@ -650,7 +717,7 @@ impl Proxy {
     }
 
     /// Reads requests from one client connection. `tunnel` is set after CONNECT.
-    async fn serve(&self, io: Io, tunnel: Option<Target>, mut pending: Option<Head>) -> io::Result<()> {
+    pub async fn serve(&self, io: Io, tunnel: Option<Target>, mut pending: Option<Head>) -> io::Result<()> {
         let (mut r, mut w) = split(io);
         let mut upstream = None;
         loop {
@@ -958,19 +1025,24 @@ impl Proxy {
         socks: bool,
     ) -> io::Result<()> {
         let (mut flow, up, down) = self.stream_flow("udp", &target, String::new())?;
-        let found = tokio::net::lookup_host((target.host.as_str(), target.port)).await;
-        let server = match found.and_then(|mut all| all.next().ok_or_else(|| bad("cannot resolve the target"))) {
+        let server = match self.resolve(&target).await.map(|all| all[0]) {
             // The same rule as in `dial`; a forwarder's target was chosen by the user.
             Ok(ip) if socks && ip.ip().is_loopback() && !client.ip().to_canonical().is_loopback() => {
                 Err(bad("clients on other machines cannot reach services on this one"))
             }
             found => found,
         };
-        flow.note = server.as_ref().err().map(|e| format!("unreachable: {e}")).unwrap_or_default();
+        let opened = async {
+            let server = server?;
+            let socket = UdpSocket::bind(if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
+            socket.connect(server).await?;
+            self.not_ourselves(socket.local_addr()?, server, true)?;
+            Ok::<_, io::Error>((server, socket))
+        }
+        .await;
+        flow.note = opened.as_ref().err().map(|e| format!("unreachable: {e}")).unwrap_or_default();
         self.store.add(flow);
-        let server = server?;
-        let socket = UdpSocket::bind(if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
-        socket.connect(server).await?;
+        let (server, socket) = opened?;
         let head = if socks { socks_head([0, 0], server) } else { Vec::new() };
         let mut buf = vec![0; 65536];
         loop {

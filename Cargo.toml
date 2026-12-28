@@ -16,6 +16,10 @@ tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "net", "i
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.12"
 
+# Already in the build through tokio; reads where a redirected connection was going.
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6.7", features = ["all"] }
+
 [lints.rust]
 unsafe_code = "deny"
 

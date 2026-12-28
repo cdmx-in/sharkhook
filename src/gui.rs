@@ -20,6 +20,7 @@ use crate::{
     pcap,
     proxy::{DEFAULT_LISTEN, Mode, Proxy, forward_spec},
     store::{Flow, joined, warn},
+    transparent,
     wire::Head,
 };
 
@@ -464,19 +465,25 @@ impl Gui {
         });
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("kind").selected_text(self.forward_kind.to_uppercase()).show_ui(ui, |ui| {
-                for kind in ["tcp", "tls", "udp"] {
+                for kind in ["tcp", "tls", "udp", "transparent"] {
                     ui.selectable_value(&mut self.forward_kind, kind, kind.to_uppercase());
                 }
             });
             ui.add(egui::TextEdit::singleline(&mut self.forward_port).hint_text("local port").desired_width(70.0));
             ui.label("to");
-            ui.add(egui::TextEdit::singleline(&mut self.forward_target).hint_text("host:port").desired_width(180.0));
+            ui.add(egui::TextEdit::singleline(&mut self.forward_target).hint_text("host:port").desired_width(180.0))
+                .on_hover_text("For a transparent listener: where to send what names no server. May be empty.");
             if ui.button("Add forwarder").clicked() {
                 let spec = format!("{}={}", self.forward_port.trim(), self.forward_target.trim());
-                let added = forward_spec(&spec, self.forward_kind == "tls").and_then(|(listen, target)| {
+                let parsed = match self.forward_kind {
+                    "transparent" => transparent::spec(&spec),
+                    kind => forward_spec(&spec, kind == "tls"),
+                };
+                let added = parsed.and_then(|(listen, target)| {
                     let mode = match self.forward_kind {
                         "tcp" => Mode::Tcp(target),
                         "tls" => Mode::Tls(target),
+                        "transparent" => Mode::Transparent(target),
                         _ => Mode::Udp(target),
                     };
                     let _inside = self.runtime.enter();

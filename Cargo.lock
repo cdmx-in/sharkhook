@@ -2249,6 +2249,7 @@ dependencies = [
  "rcgen",
  "ring",
  "ruzstd",
+ "socket2",
  "time",
  "tokio",
  "tokio-rustls",
