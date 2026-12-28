@@ -523,3 +523,36 @@ async fn odd_chunks_pass_through_unchanged_and_ssh_is_not_read_as_http() {
     let (_, list) = cli(&w, &["list"]);
     assert!(list.contains(&format!("tcp://127.0.0.1:{port}")), "{list}");
 }
+
+/// Stands in for the browser: notes its arguments and closes at once.
+#[cfg(unix)]
+#[test]
+fn the_browser_command_points_the_browser_at_its_own_proxy_and_certificate() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("browser");
+    let _ = std::fs::remove_dir_all(&dir);
+    let program = dir.join("home/browser/chrome-linux64/chrome");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    let write = |script: &str| {
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = command(&dir).args(["browser", "https://example.test/"]).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+
+    let args = dir.join("args");
+    let text = write(&format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", args.display()));
+    assert!(text.contains("closed at once"), "{text}");
+    let args = std::fs::read_to_string(args).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    let value = |name: &str| args.iter().find_map(|a| a.strip_prefix(name)).unwrap_or_else(|| panic!("{name}"));
+    assert!(text.contains(&format!("the proxy on {}\n", value("--proxy-server="))), "{text}");
+    assert_eq!(value("--ignore-certificate-errors-spki-list=").len(), 44);
+    assert_eq!(value("--user-data-dir="), dir.join("project/browser-profile").to_str().unwrap());
+    assert_eq!(args.last(), Some(&"https://example.test/"));
+
+    let text =
+        write("#!/bin/sh\necho 'error while loading shared libraries: libnss3.so' >&2\necho more >&2\nexit 127\n");
+    assert!(text.contains("127") && text.contains("libnss3.so"), "{text}");
+}

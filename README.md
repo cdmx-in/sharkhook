@@ -18,8 +18,16 @@ with a window and a command line.
 
 ## Start
 
-Run `sharkhook` with no arguments to open the window. Press **Open test browser**: it starts Chrome, Chromium or
-Edge with its own profile, already set to use SharkHook. Nothing is installed on your system.
+Run `sharkhook` with no arguments to open the window. Press **Open test browser**: it starts Chrome, Chromium, Edge
+or Brave with its own profile, already set to use SharkHook and to accept its certificate. Nothing is installed on
+your system. From the command line, `sharkhook browser` starts a proxy and the browser together.
+
+If none of them is installed, the window offers to download Google's Chrome for Testing (about 210 MB, 420 MB on
+disk) into `~/.sharkhook/browser`; `sharkhook browser --download` does the same. It does not update itself: run that
+command again for a newer one, or delete the folder to remove it. Once downloaded, it is used first.
+
+The browser shows a bar about the unsupported flag `--ignore-certificate-errors-spki-list`. That is expected: the
+flag makes this browser, and nothing else on your system, accept certificates from your SharkHook's own authority.
 
 For another app, set its HTTP and HTTPS proxy to `127.0.0.1:8080` and make it trust the certificate printed by
 `sharkhook ca` (also at `http://127.0.0.1:8080/ca.pem`).
@@ -48,6 +56,7 @@ sharkhook run --tcp 9000=db.internal:5432 --udp 5300=10.0.0.1:53 --tls 8443=brok
 
 ```
 sharkhook run                 proxy without a window
+sharkhook browser [URL...]    proxy and test browser, until you close the browser
 sharkhook list [TEXT]         captured flows
 sharkhook show ID             decoded view of one flow
 sharkhook resend ID           send an HTTP request again (--file to send your own bytes)
@@ -78,7 +87,11 @@ user folder.
   one with `--project`.
 - At most 100 requests are held at a time, and requests over 256 KiB can be held but not edited.
 - When the proxy listens beyond this machine, clients elsewhere can use it, but not to reach services on this machine.
-- Linux needs glibc 2.34 or newer. Under X11 the window also needs `libxkbcommon-x11`. The Windows program is not code-signed, so SmartScreen will warn.
+- The test browser does not start as root. On Ubuntu 23.10 and newer the downloaded browser may be refused its
+  sandbox; install Chrome or Chromium from your system's packages instead.
+- The browser's own background requests (updates, time, spelling lists) appear among the flows.
+- Linux needs glibc 2.34 or newer. Under X11 the window also needs `libxkbcommon-x11`. The Windows program is not
+  code-signed, so SmartScreen will warn.
 
 ## Build
 
