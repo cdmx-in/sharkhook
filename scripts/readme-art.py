@@ -176,7 +176,7 @@ NAMES = {
     "get": 0xE20C, "what": 0xE67C, "start": 0xE3D0, "window": 0xE18C, "socks": 0xE39C, "forward": 0xEB5A,
     "android": 0xE008, "adb": 0xEE60, "transparent": 0xE89C, "hold": 0xE57E, "cli": 0xE2D8, "data": 0xE308,
     "limits": 0xE4E0, "build": 0xE6DE, "web": 0xE288, "browser": 0xE28E, "resend": 0xE3F6, "export": 0xEAF0,
-    "recipes": 0xE2F0, "fonts": 0xE472,
+    "recipes": 0xE2F0, "licence": 0xE766, "fonts": 0xE472,
 }
 
 (ART / "hero.svg").write_text(hero())
