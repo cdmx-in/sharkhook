@@ -30,12 +30,21 @@ use tokio_rustls::{
 
 use crate::{
     ca::Ca,
-    store::{Flow, Rec, Store},
+    store::{Flow, Rec, Store, warn},
     wire::{Body, Head, bad, framing, read_head, relay},
 };
 
 /// Larger request bodies are forwarded without being held.
 const MAX_HELD: u64 = 8 * 1024 * 1024;
+/// Requests past this many are forwarded without being held: held ones are in memory.
+const MAX_WAITING: usize = 100;
+/// How long to wait for what the other side still has to say after one side is gone.
+const LINGER: Duration = Duration::from_secs(2);
+
+tokio::task_local! {
+    /// Set when the client is not on this machine.
+    static REMOTE: bool;
+}
 
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
@@ -93,7 +102,7 @@ pub struct Intercept {
 pub struct Listening {
     pub addr: SocketAddr,
     pub what: String,
-    udp: bool,
+    pub udp: bool,
     task: AbortHandle,
 }
 
@@ -268,13 +277,14 @@ fn to_origin(head: &Head) -> Option<(Target, Head, String)> {
 }
 
 /// Forwards the response. Returns whether both connections can be used again.
+/// With `to_the_end`, passes on everything the server sends: an irregular request may get several answers.
 async fn response<R, W>(
     store: &Store,
     r: &mut R,
     w: &mut W,
     flow: &mut Flow,
     rec: &Rec,
-    odd_request: bool,
+    to_the_end: bool,
 ) -> io::Result<bool>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -291,11 +301,11 @@ where
         }
         flow.status = status;
         let (body, odd) = framing(&head, Some(&flow.method));
-        // An upgraded connection (WebSocket) or an irregular request is passed through as it comes.
-        let raw = status == 101 || odd_request;
+        // An upgraded connection (WebSocket) is passed through as it comes.
+        let raw = status == 101 || to_the_end;
         store.add(flow.clone());
-        relay(r, w, if raw { Body::Close } else { body }, Some(rec)).await?;
-        return Ok(!raw && !odd && body != Body::Close && head.keeps_alive(true));
+        let clean = relay(r, w, if raw { Body::Close } else { body }, Some(rec)).await?;
+        return Ok(clean && !raw && !odd && body != Body::Close && head.keeps_alive(true));
     }
 }
 
@@ -311,8 +321,18 @@ async fn pipe(client: Io, server: Io, up: &Rec, down: &Rec) -> io::Result<()> {
         relay(&mut sr, &mut cw, Body::Close, Some(down)).await?;
         cw.shutdown().await
     };
-    tokio::try_join!(there, back)?;
-    Ok(())
+    tokio::pin!(there, back);
+    tokio::select! {
+        sent = &mut there => match sent {
+            Ok(()) => back.await,
+            // The server may stop reading and still have something to say.
+            Err(e) => timeout(LINGER, back).await.unwrap_or(Ok(())).and(Err(e)),
+        },
+        got = &mut back => {
+            got?;
+            there.await
+        }
+    }
 }
 
 impl Proxy {
@@ -357,21 +377,24 @@ impl Proxy {
     }
 
     /// Stops accepting on one listener; open connections finish.
-    pub fn stop(&self, addr: SocketAddr) {
+    pub fn stop(&self, addr: SocketAddr, udp: bool) {
         self.listening.lock().unwrap().retain(|l| {
-            if l.addr == addr {
+            let this = l.addr == addr && l.udp == udp;
+            if this {
                 l.task.abort();
             }
-            l.addr != addr
+            !this
         });
     }
 
     async fn accept(self: Arc<Self>, listener: TcpListener, mode: Arc<Mode>) {
         loop {
             match listener.accept().await {
-                Ok((tcp, _)) => {
+                Ok((tcp, from)) => {
                     let (me, mode) = (self.clone(), mode.clone());
-                    tokio::spawn(async move {
+                    // A forwarder's target was chosen by the user; a proxy's by the client.
+                    let remote = matches!(*mode, Mode::Http) && !from.ip().to_canonical().is_loopback();
+                    tokio::spawn(REMOTE.scope(remote, async move {
                         let done = match &*mode {
                             Mode::Http => me.client(tcp).await,
                             Mode::Tcp(t) => me.raw(Box::new(tcp), t.clone(), "tcp", Vec::new()).await,
@@ -381,12 +404,12 @@ impl Proxy {
                         if let Err(e) = done
                             && !routine(&e)
                         {
-                            eprintln!("sharkhook: {e}");
+                            warn(e);
                         }
-                    });
+                    }));
                 }
                 Err(e) => {
-                    eprintln!("sharkhook: accept failed: {e}");
+                    warn(format!("accept failed: {e}"));
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
@@ -412,6 +435,9 @@ impl Proxy {
             });
         if is_self {
             return Err(bad("that address is SharkHook itself"));
+        }
+        if peer.ip().to_canonical().is_loopback() && REMOTE.try_with(|r| *r).unwrap_or(false) {
+            return Err(bad("clients on other machines cannot reach services on this one"));
         }
         tcp.set_nodelay(true)?;
         if !t.tls {
@@ -484,8 +510,11 @@ impl Proxy {
         let hello = start.client_hello();
         let name = hello.server_name().map(str::to_string).unwrap_or(address);
         let alpn: Vec<Vec<u8>> = hello.alpn().map(|a| a.map(<[u8]>::to_vec).collect()).unwrap_or_default();
-        let untrusted = |e: io::Error| {
-            io::Error::other(format!("TLS with the client for {name} failed ({e}). Does it trust the SharkHook CA?"))
+        // Listed, or an app that refuses the certificate would leave no trace.
+        let untrusted = |mut flow: Flow, e: io::Error| {
+            flow.note = format!("TLS with the client failed: {e}. Does it trust the SharkHook CA?");
+            self.store.add(flow);
+            Ok(())
         };
         let as_http = http && (alpn.is_empty() || alpn.iter().any(|p| p == b"http/1.1"));
         t.tls = true;
@@ -498,8 +527,10 @@ impl Proxy {
             t.host = name.clone();
         }
         if as_http {
-            let stream = start.into_stream(self.ca.server_config(&name)?).await.map_err(untrusted)?;
-            let mut stream = BufReader::new(stream);
+            let mut stream = match start.into_stream(self.ca.server_config(&name)?).await {
+                Ok(s) => BufReader::new(s),
+                Err(e) => return untrusted(self.stream_flow("tls", &t, String::new())?.0, e),
+            };
             if let Some(server) = self.server_first(&mut stream, &t).await {
                 return self.join(Box::new(stream), server, t, "tls").await;
             }
@@ -522,7 +553,10 @@ impl Proxy {
         let mut config = (*self.ca.server_config(&name)?).clone();
         flow.note = chosen.as_deref().map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
         config.alpn_protocols = chosen.into_iter().collect();
-        let stream = start.into_stream(Arc::new(config)).await.map_err(untrusted)?;
+        let stream = match start.into_stream(Arc::new(config)).await {
+            Ok(s) => s,
+            Err(e) => return untrusted(flow, e),
+        };
         self.store.add(flow);
         pipe(Box::new(stream), server, &up, &down).await
     }
@@ -628,11 +662,14 @@ impl Proxy {
                     }
                 },
             };
-            if !self.exchange(&mut r, &mut w, &mut upstream, target, head, path).await? {
+            let in_tunnel = tunnel.is_some();
+            if !self.exchange(&mut r, &mut w, &mut upstream, target, head, path, in_tunnel).await? {
                 break;
             }
         }
         let _ = w.shutdown().await;
+        // Closing with unread input resets the connection, and the client could lose the answer.
+        let _ = timeout(LINGER, tokio::io::copy(&mut r, &mut tokio::io::sink())).await;
         Ok(())
     }
 
@@ -662,10 +699,11 @@ impl Proxy {
 
     fn wants(&self, url: &str) -> bool {
         let i = self.intercept.lock().unwrap();
-        i.on && url.contains(&i.filter)
+        i.on && i.held.len() < MAX_WAITING && url.contains(&i.filter)
     }
 
     /// One request and its response.
+    #[allow(clippy::too_many_arguments)]
     async fn exchange(
         &self,
         r: &mut Reader,
@@ -674,10 +712,11 @@ impl Proxy {
         target: Target,
         head: Head,
         path: String,
+        in_tunnel: bool,
     ) -> io::Result<bool> {
         let (mut body, odd) = framing(&head, None);
         let upgrade = !head.values("upgrade").is_empty();
-        let client_keeps = head.keeps_alive(false);
+        let mut client_keeps = head.keeps_alive(false);
         let mut flow = Flow {
             kind: if target.tls { "https" } else { "http" }.into(),
             host: target.host.clone(),
@@ -701,6 +740,11 @@ impl Proxy {
             body = Body::None;
             match self.hold(flow.url(), request.clone()).await {
                 Some(edited) => {
+                    if edited != request {
+                        // It may now be something the client does not expect the answer to.
+                        client_keeps = false;
+                        flow.note = "edited".into();
+                    }
                     let head = Head(edited);
                     (flow.method, flow.path) = (head.method(), head.target());
                     request = head.0;
@@ -762,15 +806,20 @@ impl Proxy {
                 }
                 Ok::<_, io::Error>(())
             };
-            let down = response(&self.store, ur, w, &mut flow, &down_rec, odd);
+            // Outside a tunnel the client's next request may be for another server, so it stops at one answer.
+            let down = response(&self.store, ur, w, &mut flow, &down_rec, odd && in_tunnel);
             tokio::pin!(up, down);
             // The server may answer before the body has been sent (100 Continue, an early error).
             tokio::select! {
                 biased;
-                sent = &mut up => {
-                    sent?;
-                    Ok::<_, io::Error>(down.await? && !through)
-                }
+                sent = &mut up => match sent {
+                    Ok(()) => Ok::<_, io::Error>(down.await? && !through),
+                    // The server may refuse the body and still have answered.
+                    Err(e) => match timeout(LINGER, down).await {
+                        Ok(Ok(_)) => Ok(false),
+                        _ => Err(e),
+                    },
+                },
                 keeps = &mut down => {
                     keeps?;
                     Ok(false)
@@ -787,7 +836,7 @@ impl Proxy {
             }
             Err(e) => {
                 *upstream = None;
-                if flow.status == 0 {
+                if self.store.get(id).is_none() {
                     flow.note = format!("failed: {e}");
                     self.store.add(flow);
                     reply(w, "502 Bad Gateway", "text/plain", &format!("SharkHook: {e}\n")).await?;
@@ -808,18 +857,29 @@ impl Proxy {
         let head = Head(request);
         let mut flow = Flow { id, method: head.method(), path: head.target(), status: 0, note: "resent".into(), ..old };
         up.write(&head.0)?;
-        w.write_all(&head.0).await?;
-        w.flush().await?;
+        // An irregular request may get several answers, and only the server knows when it is done.
+        let odd = framing(&head, None).1;
         let mut sink = tokio::io::sink();
-        let answer = response(&self.store, &mut r, &mut sink, &mut flow, &down, false);
-        let answer = timeout(Duration::from_secs(30), answer).await;
+        let answer = async {
+            let sent = async {
+                w.write_all(&head.0).await?;
+                w.flush().await
+            }
+            .await;
+            let answer = response(&self.store, &mut r, &mut sink, &mut flow, &down, odd).await;
+            // The server may refuse the body and still have answered.
+            if answer.is_err() { sent.and(answer) } else { answer }
+        };
+        let answer = timeout(Duration::from_secs(if odd { 5 } else { 30 }), answer).await;
+        let answered = self.store.get(id).is_some();
         let failed = match answer {
             Ok(Ok(_)) => None,
+            Err(_) if odd && answered => None,
             Ok(Err(e)) => Some(e),
             Err(_) => Some(io::Error::new(io::ErrorKind::TimedOut, "no complete answer in 30 seconds")),
         };
         if let Some(e) = failed {
-            if flow.status == 0 {
+            if !answered {
                 flow.note = format!("resent, failed: {e}");
                 self.store.add(flow);
             }
@@ -860,17 +920,19 @@ impl Proxy {
                 if sessions.len() >= 512 {
                     continue;
                 }
-                let (tx, rx) = mpsc::channel(64);
+                let (tx, rx) = mpsc::channel(1024);
                 sessions.insert(key.clone(), tx);
                 let (me, listener, target) = (self.clone(), listener.clone(), key.1.clone());
                 tokio::spawn(async move {
                     if let Err(e) = me.udp_session(listener, from, target, rx, socks).await {
-                        eprintln!("sharkhook: udp: {e}");
+                        warn(format!("udp: {e}"));
                     }
                 });
             }
-            if let Some(tx) = sessions.get(&key) {
-                let _ = tx.try_send(data.to_vec());
+            if let Some(tx) = sessions.get(&key)
+                && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(data.to_vec())
+            {
+                warn(format!("udp: datagrams from {from} arrive too fast; one was dropped"));
             }
         }
     }
@@ -883,14 +945,20 @@ impl Proxy {
         mut packets: mpsc::Receiver<Vec<u8>>,
         socks: bool,
     ) -> io::Result<()> {
-        let server = tokio::net::lookup_host((target.host.as_str(), target.port))
-            .await?
-            .next()
-            .ok_or_else(|| bad("cannot resolve the target"))?;
+        let (mut flow, up, down) = self.stream_flow("udp", &target, String::new())?;
+        let found = tokio::net::lookup_host((target.host.as_str(), target.port)).await;
+        let server = match found.and_then(|mut all| all.next().ok_or_else(|| bad("cannot resolve the target"))) {
+            // The same rule as in `dial`; a forwarder's target was chosen by the user.
+            Ok(ip) if socks && ip.ip().is_loopback() && !client.ip().to_canonical().is_loopback() => {
+                Err(bad("clients on other machines cannot reach services on this one"))
+            }
+            found => found,
+        };
+        flow.note = server.as_ref().err().map(|e| format!("unreachable: {e}")).unwrap_or_default();
+        self.store.add(flow);
+        let server = server?;
         let socket = UdpSocket::bind(if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
         socket.connect(server).await?;
-        let (flow, up, down) = self.stream_flow("udp", &target, String::new())?;
-        self.store.add(flow);
         let head = if socks { socks_head([0, 0], server) } else { Vec::new() };
         let mut buf = vec![0; 65536];
         loop {
@@ -908,5 +976,32 @@ impl Proxy {
                 () = tokio::time::sleep(Duration::from_secs(60)) => return Ok(()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_http1_is_read_as_http() {
+        for http in ["GET / HTTP/1.1\r\n", "PO", "get / HTTP/1.0\r\n", "BREW /pot HTTP/1.1\r\n"] {
+            assert!(looks_http(http.as_bytes()), "{http}");
+        }
+        for other in ["SSH-2.0-client\r\n", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", "NICK a\r\n", "\0\x01"] {
+            assert!(!looks_http(other.as_bytes()), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_machines_cannot_reach_services_on_this_one() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-remote-{}", std::process::id()));
+        let proxy = Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false);
+        let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = service.local_addr().unwrap().port();
+        let t = Target { host: "localhost".into(), port, tls: false, ip: Some(Ipv4Addr::LOCALHOST.into()) };
+        assert!(REMOTE.scope(true, proxy.connect(&t, Vec::new())).await.is_err());
+        assert!(REMOTE.scope(false, proxy.connect(&t, Vec::new())).await.is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

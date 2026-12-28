@@ -34,7 +34,7 @@ const HELP: &str = "sharkhook - see, decode and resend the traffic of the apps y
   sharkhook ca                  path of the certificate to trust
 
 Listeners (window and run):
-  --listen ADDR                HTTP/HTTPS proxy, default 127.0.0.1:8080 ('none' for no proxy)
+  --listen ADDR                HTTP, HTTPS and SOCKS5 proxy, default 127.0.0.1:8080 ('none' for no proxy)
   --tcp PORT=HOST:PORT         forward TCP and record it
   --tls PORT=HOST:PORT         same, decrypting TLS in between
   --udp PORT=HOST:PORT         forward UDP and record it
@@ -180,7 +180,10 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
                     None => {
                         writeln!(out, "{}", flow.summary())?;
                         if store.is_cut(wanted) {
-                            writeln!(out, "(only the first 16 MiB were kept)")?;
+                            writeln!(
+                                out,
+                                "(not all bytes were kept: the limits are 16 MiB a flow and 10 GiB a project)"
+                            )?;
                         }
                         for part in decode::decode(&flow, &chunks) {
                             let mut text = String::new();
@@ -205,7 +208,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("sharkhook: {e}");
+            store::warn(e);
             ExitCode::FAILURE
         }
     }

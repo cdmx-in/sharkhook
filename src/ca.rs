@@ -91,7 +91,12 @@ impl Ca {
             .map_err(other)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let config = Arc::new(config);
-        self.cache.lock().unwrap().insert(host.to_string(), config.clone());
+        let mut cache = self.cache.lock().unwrap();
+        // A page can ask for any number of random names.
+        if cache.len() >= 1000 {
+            cache.clear();
+        }
+        cache.insert(host.to_string(), config.clone());
         Ok(config)
     }
 

@@ -113,8 +113,11 @@ fn mono(text: impl Into<String>) -> RichText {
     RichText::new(text).monospace()
 }
 
-/// Text for the editor: only for requests that are text, shown with plain line ends.
+/// Text for the editor, with plain line ends: only for requests that are text and that it can show smoothly.
 fn editable(request: &[u8]) -> Option<String> {
+    if request.len() > 256 * 1024 {
+        return None;
+    }
     std::str::from_utf8(request).ok().map(|s| s.replace("\r\n", "\n"))
 }
 
@@ -125,7 +128,11 @@ fn wire_bytes(edit: &str, original: &[u8], fix_length: bool) -> Vec<u8> {
     }
     let (head, body) = edit.split_once("\n\n").unwrap_or((edit.trim_end(), ""));
     let original_head = original.windows(4).position(|w| w == b"\r\n\r\n").map_or(original.len(), |i| i + 4);
-    let body = if original[original_head..].windows(2).any(|w| w == b"\r\n") {
+    let original_body = &original[original_head..];
+    let body = if editable(original_body).as_deref() == Some(body) {
+        // Only the head was edited. The body may mix line ends.
+        String::from_utf8_lossy(original_body).into_owned()
+    } else if original_body.windows(2).any(|w| w == b"\r\n") {
         body.replace('\n', "\r\n")
     } else {
         body.to_string()
@@ -173,7 +180,8 @@ fn open_browser(proxy: SocketAddr, key_hash: &str, profile: PathBuf) -> io::Resu
 
 fn tree(ui: &mut egui::Ui, nodes: &[Node], depth: usize, field: &mut Option<Range<usize>>, jump: &mut bool) {
     for (i, node) in nodes.iter().enumerate() {
-        let label: String = decode::shown(node.label.as_bytes()).chars().take(400).collect();
+        // Cut first: this runs for every frame, and a label can be a line of many megabytes.
+        let label = decode::shown(node.label.chars().take(400).collect::<String>().as_bytes());
         let chosen = node.range.is_some() && node.range == *field;
         let clicked = if node.children.is_empty() {
             ui.selectable_label(chosen, mono(label)).clicked()
@@ -264,10 +272,15 @@ impl Gui {
             if ui.button("Export all to .pcap").clicked() {
                 let path = self.proxy.store.dir.join("all.pcap");
                 let ids: Vec<u64> = self.proxy.store.flows().iter().map(|f| f.id).collect();
-                match pcap::export(&self.proxy.store, &ids, &path) {
-                    Ok(()) => self.say(format!("Saved {} (holds decrypted secrets)", path.display())),
-                    Err(e) => self.say(format!("Export failed: {e}")),
-                }
+                self.say("Exporting...");
+                let (proxy, message) = (self.proxy.clone(), self.message.clone());
+                std::thread::spawn(move || {
+                    let text = match pcap::export(&proxy.store, &ids, &path) {
+                        Ok(()) => format!("Saved {} (holds decrypted secrets)", path.display()),
+                        Err(e) => format!("Export failed: {e}"),
+                    };
+                    *message.lock().unwrap() = text;
+                });
             }
             ui.menu_button("Certificate", |ui| {
                 ui.label(mono(self.proxy.ca.path.display().to_string()));
@@ -293,13 +306,16 @@ impl Gui {
     }
 
     fn listeners(&mut self, ui: &mut egui::Ui) {
-        let listening: Vec<(SocketAddr, String)> =
-            self.proxy.listening.lock().unwrap().iter().map(|l| (l.addr, l.what.clone())).collect();
+        let listening: Vec<(SocketAddr, bool, String)> =
+            self.proxy.listening.lock().unwrap().iter().map(|l| (l.addr, l.udp, l.what.clone())).collect();
         ui.horizontal_wrapped(|ui| {
-            for (addr, what) in listening {
+            for (addr, udp, what) in listening {
                 ui.label(mono(format!("{addr} {what}")));
+                if !addr.ip().is_loopback() {
+                    ui.colored_label(Color32::LIGHT_RED, "other machines can use this");
+                }
                 if ui.small_button("stop").clicked() {
-                    self.proxy.stop(addr);
+                    self.proxy.stop(addr, udp);
                 }
                 ui.separator();
             }
@@ -378,7 +394,7 @@ impl Gui {
             self.held_for = id;
             self.held_edit = editable(&request).unwrap_or_default();
         }
-        let is_text = std::str::from_utf8(&request).is_ok();
+        let is_text = editable(&request).is_some();
         ui.heading(format!("Held request ({waiting} waiting)"));
         ui.label(mono(decode::shown(url.as_bytes())));
         let mut verdict = None;
@@ -403,7 +419,7 @@ impl Gui {
                 ui.add(egui::TextEdit::multiline(&mut self.held_edit).code_editor().desired_width(f32::INFINITY));
             });
         } else {
-            ui.label("The body is binary; it can be forwarded or dropped, not edited.");
+            ui.label("The request is binary or larger than 256 KiB; it can be forwarded or dropped, not edited.");
         }
         true
     }
@@ -420,7 +436,10 @@ impl Gui {
         };
         ui.label(mono(view.flow.summary()));
         if self.proxy.store.is_cut(view.flow.id) {
-            ui.colored_label(Color32::YELLOW, "Only the first 16 MiB were kept.");
+            ui.colored_label(
+                Color32::YELLOW,
+                "Not all bytes were kept: the limits are 16 MiB a flow and 10 GiB a project.",
+            );
         }
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Decoded, "Decoded");
@@ -463,7 +482,7 @@ impl Gui {
             self.edit_for = view.flow.id;
             self.edit = editable(&view.request).unwrap_or_default();
         }
-        let is_text = std::str::from_utf8(&view.request).is_ok();
+        let is_text = editable(&view.request).is_some();
         ui.horizontal(|ui| {
             if ui.button("Send").clicked() {
                 let bytes =
@@ -491,7 +510,7 @@ impl Gui {
             });
         } else {
             let method = Head(view.request.clone()).method();
-            ui.label(format!("This {method} request has a binary body; Send repeats it unchanged."));
+            ui.label(format!("This {method} request is binary or larger than 256 KiB; Send repeats it unchanged."));
         }
     }
 
@@ -499,8 +518,9 @@ impl Gui {
     fn wireshark(&mut self, ui: &mut egui::Ui, id: u64) {
         let path = self.proxy.store.dir.join(format!("flow-{id}.pcap"));
         let program = |name: &str| {
+            // On Windows by full path: a bare name is looked up next to this program first, often in Downloads.
             let installed = PathBuf::from(r"C:\Program Files\Wireshark").join(format!("{name}.exe"));
-            if installed.exists() { installed } else { PathBuf::from(name) }
+            if cfg!(windows) { installed } else { PathBuf::from(name) }
         };
         ui.horizontal(|ui| {
             if ui.button("Open in Wireshark").clicked() {
@@ -566,5 +586,12 @@ mod tests {
         assert_eq!(super::wire_bytes(&text, original, true), original);
         let edited = text.replace("\n\na\n", "\n\nlonger");
         assert_eq!(super::wire_bytes(&edited, original, true), b"POST / HTTP/1.1\r\nContent-Length: 6\r\n\r\nlonger");
+        // A header edit leaves a body with mixed line ends alone.
+        let mixed = b"POST / HTTP/1.1\r\nA: 1\r\n\r\n--b\r\nunix\nfile\r\n--b--";
+        let edited = super::editable(mixed).unwrap().replace("A: 1", "A: 2");
+        assert_eq!(
+            super::wire_bytes(&edited, mixed, true),
+            String::from_utf8_lossy(mixed).replace("A: 1", "A: 2").as_bytes()
+        );
     }
 }

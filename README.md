@@ -60,6 +60,9 @@ Flows are stored in `~/.sharkhook/project` (change with `--project`). They hold 
 do `.pcap` exports. The certificate authority is made on your machine; keep `~/.sharkhook/ca.key` private, and
 remove the certificate from your trust store when you are done with it.
 
+On Linux only you can read these files. On Windows they have the rights of their folder, so keep `--project` inside your
+user folder.
+
 ## Limits
 
 - The HTTP proxy speaks HTTP/1.1. HTTP/2 clients that cannot fall back (gRPC) are passed through as a stream and
@@ -70,7 +73,10 @@ remove the certificate from your trust store when you are done with it.
   the server. If neither side sends anything for 0.3 seconds, SharkHook connects to see whether the server speaks
   first; when the client then does, that connection is dropped and a new one is made.
 - Server certificates are checked; `--insecure` turns that off for test servers.
-- Each flow keeps the first 16 MiB.
+- Each flow keeps the first 16 MiB, and a project 10 GiB; traffic past that is forwarded but not recorded. Start a new
+  one with `--project`.
+- At most 100 requests are held at a time, and requests over 256 KiB can be held but not edited.
+- When the proxy listens beyond this machine, clients elsewhere can use it, but not to reach services on this machine.
 - Linux needs glibc 2.34 or newer. The Windows program is not code-signed, so SmartScreen will warn.
 
 ## Build
