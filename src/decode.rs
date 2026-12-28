@@ -2,9 +2,11 @@
 //! All input is hostile: every read is bounds checked and every expansion is capped.
 
 use std::{
+    collections::{BTreeMap, VecDeque},
     io::Read,
     net::{Ipv4Addr, Ipv6Addr},
     ops::Range,
+    sync::LazyLock,
 };
 
 use crate::{
@@ -64,18 +66,24 @@ pub fn decode(flow: &Flow, chunks: &[Chunk]) -> Vec<Part> {
             })
             .collect();
     }
-    [("Client -> server", true), ("Server -> client", false)]
-        .into_iter()
-        .map(|(title, from_client)| {
-            let data = joined(chunks, from_client);
-            let nodes = if flow.note == "h2" || data.starts_with(H2_PREFACE) {
-                http2(&data)
-            } else {
-                tls(&data).unwrap_or_else(|| content(&data, ""))
-            };
-            Part { title: format!("{title} ({} bytes)", data.len()), data, nodes }
-        })
-        .collect()
+    let (mut parts, mut bodies, mut streams) = (Vec::new(), Vec::new(), BTreeMap::new());
+    let mut h2 = flow.note == "h2";
+    for (title, side) in [("Client -> server", "request"), ("Server -> client", "response")] {
+        let data = joined(chunks, side == "request");
+        h2 |= data.starts_with(H2_PREFACE); // Only the client sends it.
+        let nodes = if h2 {
+            let nodes = http2(&data, &mut streams);
+            bodies.extend(stream_bodies(side, &mut streams));
+            nodes
+        } else {
+            tls(&data).unwrap_or_else(|| content(&data, ""))
+        };
+        parts.push(Part { title: format!("{title} ({} bytes)", data.len()), data, nodes });
+    }
+    // Each answer goes after its request.
+    bodies.sort_by_key(|b| b.0);
+    parts.extend(bodies.into_iter().map(|b| b.1));
+    parts
 }
 
 pub fn tree_text(nodes: &[Node], depth: usize, out: &mut String) {
@@ -153,12 +161,7 @@ fn http(title: &str, data: Vec<u8>, flow: &Flow, is_response: bool) -> Vec<Part>
             if head.has_token("transfer-encoding", "chunked") {
                 decoded = dechunk(rest);
             }
-            // At most four layers: each one is another decompression pass.
-            for encoding in head.values("content-encoding").join(",").split(',').rev().take(4) {
-                if let Some(out) = decompress(encoding, &decoded) {
-                    decoded = out;
-                }
-            }
+            decoded = decompress_all(&head.values("content-encoding").join(","), decoded, MAX_DECODED);
             let kind = head.values("content-type").first().cloned().unwrap_or_default();
             let summary = format!("Body: {} bytes on the wire, {} decoded  {kind}", rest.len(), decoded.len());
             nodes.push(Node::new(summary, at..data.len()));
@@ -187,7 +190,17 @@ fn dechunk(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decompress(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
+/// Undoes a Content-Encoding list. At most four layers: each one is another decompression pass.
+fn decompress_all(encodings: &str, mut data: Vec<u8>, limit: usize) -> Vec<u8> {
+    for encoding in encodings.split(',').rev().take(4) {
+        if let Some(out) = decompress(encoding, &data, limit) {
+            data = out;
+        }
+    }
+    data
+}
+
+fn decompress(encoding: &str, data: &[u8], limit: usize) -> Option<Vec<u8>> {
     let reader: Box<dyn Read + '_> = match encoding.trim().to_ascii_lowercase().as_str() {
         "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(data)),
         "deflate" if data.first() == Some(&0x78) => Box::new(flate2::read::ZlibDecoder::new(data)),
@@ -198,7 +211,7 @@ fn decompress(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
     };
     let mut out = Vec::new();
     // A cut-off capture still shows what did decompress.
-    let result = reader.take(MAX_DECODED as u64).read_to_end(&mut out);
+    let result = reader.take(limit as u64).read_to_end(&mut out);
     (result.is_ok() || !out.is_empty()).then_some(out)
 }
 
@@ -210,9 +223,8 @@ fn content(data: &[u8], content_type: &str) -> Vec<Node> {
     if data.is_empty() {
         return Vec::new();
     }
-    if guess
-        && kind.starts_with("application/grpc")
-        && let Some(nodes) = grpc(data, 0)
+    if kind.starts_with("application/grpc")
+        && let Some(nodes) = grpc(data, true)
     {
         return nodes;
     }
@@ -231,7 +243,7 @@ fn content(data: &[u8], content_type: &str) -> Vec<Node> {
         }
         return lines(data, 0);
     }
-    if guess && let Some(nodes) = grpc(data, 0) {
+    if guess && let Some(nodes) = grpc(data, false) {
         return nodes;
     }
     if guess && let Some(nodes) = protobuf(data, 0, 0) {
@@ -382,21 +394,34 @@ fn protobuf(data: &[u8], base: usize, depth: u8) -> Option<Vec<Node>> {
 }
 
 /// gRPC frames: a flag byte, four bytes of length, then the message.
-fn grpc(data: &[u8], base: usize) -> Option<Vec<Node>> {
+/// `known` data may stop in the middle of a message; otherwise that means it is not gRPC.
+fn grpc(data: &[u8], known: bool) -> Option<Vec<Node>> {
     let mut pos = 0;
     let mut nodes = Vec::new();
     while pos < data.len() && nodes.len() < MAX_NODES {
-        let header = data.get(pos..pos + 5)?;
-        let len = u32::from_be_bytes(header[1..].try_into().ok()?) as usize;
-        let body = data.get(pos + 5..(pos + 5).checked_add(len)?)?;
-        let children = match header[0] {
-            0 => protobuf(body, base + pos + 5, 0).unwrap_or_default(),
-            1 => vec![Node::note("compressed message")],
-            0x80 => lines(body, base + pos + 5), // gRPC-Web trailers
-            _ => return None,
+        let Some(header) = data.get(pos..pos + 5) else {
+            nodes.push(Node::new("start of a gRPC message", pos..data.len()));
+            return known.then_some(nodes);
         };
-        nodes.push(Node::new(format!("gRPC message, {len} bytes"), base + pos..base + pos + 5 + len).with(children));
-        pos += 5 + len;
+        if !matches!(header[0], 0 | 1 | 0x80) {
+            return None;
+        }
+        let len = u32::from_be_bytes(header[1..].try_into().ok()?) as usize;
+        let at = pos + 5;
+        let Some(body) = data.get(at..at.checked_add(len)?) else {
+            let label = format!("gRPC message, {} of {len} bytes captured", data.len() - at);
+            nodes.push(Node::new(label, pos..data.len()));
+            return known.then_some(nodes);
+        };
+        let children = match header[0] {
+            // Guessing at a schema builds a node per field, so only the first megabyte gets it.
+            0 if at + len <= 1 << 20 => protobuf(body, at, 0).unwrap_or_default(),
+            0 => Vec::new(),
+            1 => vec![Node::note("compressed message")],
+            _ => lines(body, at), // gRPC-Web trailers
+        };
+        nodes.push(Node::new(format!("gRPC message, {len} bytes"), pos..at + len).with(children));
+        pos = at + len;
     }
     (!nodes.is_empty()).then_some(nodes)
 }
@@ -552,7 +577,204 @@ fn tls(data: &[u8]) -> Option<Vec<Node>> {
     Some(nodes)
 }
 
-fn http2(data: &[u8]) -> Vec<Node> {
+/// Headers every HPACK decoder knows from the start (RFC 7541, appendix A).
+#[rustfmt::skip]
+const STATIC_HEADERS: [(&str, &str); 61] = [
+    (":authority", ""), (":method", "GET"), (":method", "POST"), (":path", "/"), (":path", "/index.html"),
+    (":scheme", "http"), (":scheme", "https"), (":status", "200"), (":status", "204"), (":status", "206"),
+    (":status", "304"), (":status", "400"), (":status", "404"), (":status", "500"), ("accept-charset", ""),
+    ("accept-encoding", "gzip, deflate"), ("accept-language", ""), ("accept-ranges", ""), ("accept", ""),
+    ("access-control-allow-origin", ""), ("age", ""), ("allow", ""), ("authorization", ""), ("cache-control", ""),
+    ("content-disposition", ""), ("content-encoding", ""), ("content-language", ""), ("content-length", ""),
+    ("content-location", ""), ("content-range", ""), ("content-type", ""), ("cookie", ""), ("date", ""), ("etag", ""),
+    ("expect", ""), ("expires", ""), ("from", ""), ("host", ""), ("if-match", ""), ("if-modified-since", ""),
+    ("if-none-match", ""), ("if-range", ""), ("if-unmodified-since", ""), ("last-modified", ""), ("link", ""),
+    ("location", ""), ("max-forwards", ""), ("proxy-authenticate", ""), ("proxy-authorization", ""), ("range", ""),
+    ("referer", ""), ("refresh", ""), ("retry-after", ""), ("server", ""), ("set-cookie", ""),
+    ("strict-transport-security", ""), ("transfer-encoding", ""), ("user-agent", ""), ("vary", ""), ("via", ""),
+    ("www-authenticate", ""),
+];
+
+/// Length in bits of the Huffman code of each byte, then of the end mark (RFC 7541, appendix B).
+/// The code is canonical, so the lengths are all of it.
+#[rustfmt::skip]
+const HUFFMAN_BITS: [u8; 257] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12,
+    10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6,
+    5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22,
+    22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22, 21, 20,
+    22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28,
+    27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28,
+    27, 27, 27, 27, 27, 26, 30,
+];
+
+fn huffman(data: &[u8]) -> Option<Vec<u8>> {
+    /// Symbols in the order of their codes, and how many there are of each length.
+    static CODE: LazyLock<(Vec<usize>, [u32; 31])> = LazyLock::new(|| {
+        let mut symbols: Vec<usize> = (0..HUFFMAN_BITS.len()).collect();
+        symbols.sort_by_key(|&s| HUFFMAN_BITS[s]);
+        let mut counts = [0; 31];
+        HUFFMAN_BITS.iter().for_each(|&bits| counts[bits as usize] += 1);
+        (symbols, counts)
+    });
+    let (symbols, counts) = &*CODE;
+    let mut out = Vec::new();
+    // `first` is the lowest code of this length and `index` its symbol. Every 30-bit code has a symbol,
+    // so `len` stays inside `counts`.
+    let (mut code, mut first, mut index, mut len) = (0u32, 0u32, 0, 0);
+    for bit in data.iter().flat_map(|b| (0..8).rev().map(move |i| b >> i & 1)) {
+        (code, first, len) = (code << 1 | u32::from(bit), first << 1, len + 1);
+        if code - first < counts[len] {
+            out.push(u8::try_from(symbols[index + (code - first) as usize]).ok()?);
+            (code, first, index, len) = (0, 0, 0, 0);
+        } else {
+            first += counts[len];
+            index += counts[len] as usize;
+        }
+    }
+    // What is left must be padding: less than a byte of ones.
+    (len < 8 && code == (1 << len) - 1).then_some(out)
+}
+
+/// An HPACK integer whose first byte has `bits` bits of it.
+fn hpack_int(data: &[u8], pos: &mut usize, bits: u32) -> Option<usize> {
+    let most = (1 << bits) - 1;
+    let n = *data.get(*pos)? as usize & most;
+    *pos += 1;
+    if n < most { Some(n) } else { usize::try_from(varint(data, pos)?).ok()?.checked_add(most) }
+}
+
+fn hpack_string(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    let coded = data.get(*pos)? & 0x80 != 0;
+    let len = hpack_int(data, pos, 7)?;
+    let raw = data.get(*pos..pos.checked_add(len)?)?;
+    *pos += len;
+    if coded { huffman(raw) } else { Some(raw.to_vec()) }
+}
+
+/// Headers of one direction of a connection. Each block can refer to headers sent in earlier ones.
+struct Hpack {
+    table: VecDeque<(Vec<u8>, Vec<u8>)>,
+    size: usize,
+    max_size: usize,
+    /// Bytes it may still produce: one byte of input can stand for a very long header.
+    /// This also bounds the table, whatever size the sender asks for.
+    room: usize,
+}
+
+struct Header {
+    name: Vec<u8>,
+    value: Vec<u8>,
+    range: Range<usize>,
+}
+
+impl Hpack {
+    fn get(&self, index: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+        let index = index.checked_sub(1)?;
+        match STATIC_HEADERS.get(index) {
+            Some((name, value)) => Some((name.as_bytes().to_vec(), value.as_bytes().to_vec())),
+            None => self.table.get(index - STATIC_HEADERS.len()).cloned(),
+        }
+    }
+
+    /// Drops the oldest headers until the table fits.
+    fn trim(&mut self) {
+        while self.size > self.max_size
+            && let Some((name, value)) = self.table.pop_back()
+        {
+            self.size -= name.len() + value.len() + 32;
+        }
+    }
+
+    /// Adds the headers of a block to `out`. None: it is damaged, and so is the state for later blocks.
+    fn read(&mut self, block: &[u8], out: &mut Vec<Header>) -> Option<()> {
+        let mut pos = 0;
+        while let Some(&first) = block.get(pos) {
+            let start = pos;
+            let (name, value) = match first {
+                0x80.. => self.get(hpack_int(block, &mut pos, 7)?)?,
+                0x20..0x40 => {
+                    self.max_size = hpack_int(block, &mut pos, 5)?;
+                    self.trim();
+                    continue;
+                }
+                _ => {
+                    let index = hpack_int(block, &mut pos, if first >= 0x40 { 6 } else { 4 })?;
+                    let name = if index == 0 { hpack_string(block, &mut pos)? } else { self.get(index)?.0 };
+                    (name, hpack_string(block, &mut pos)?)
+                }
+            };
+            let size = name.len() + value.len() + 32;
+            self.room = self.room.checked_sub(size)?;
+            if (0x40..0x80).contains(&first) {
+                self.size += size;
+                self.table.push_front((name.clone(), value.clone()));
+                self.trim();
+            }
+            out.push(Header { name, value, range: start..pos });
+        }
+        Some(())
+    }
+}
+
+/// What one HTTP/2 stream carried in one direction.
+#[derive(Default)]
+struct Stream {
+    method: String,
+    path: String,
+    status: String,
+    kind: String,
+    encoding: String,
+    body: Vec<u8>,
+}
+
+/// A header block and the frame it started in.
+struct Block {
+    node: usize,
+    stream: u32,
+    /// Where it is in the captured bytes, unless it is spread over several frames.
+    base: Option<usize>,
+    data: Vec<u8>,
+}
+
+impl Block {
+    /// `hpack` is None once a block was damaged: those after it cannot be trusted.
+    fn read(&self, hpack: &mut Option<Hpack>, streams: &mut BTreeMap<u32, Stream>) -> Vec<Node> {
+        let mut headers = Vec::new();
+        if hpack.as_mut().and_then(|h| h.read(&self.data, &mut headers)).is_none() {
+            *hpack = None;
+        }
+        let stream = streams.entry(self.stream).or_default();
+        let mut nodes = Vec::new();
+        for Header { name, value, range } in headers {
+            let value = shown(&value);
+            nodes.push(Node {
+                label: format!("{}: {value}", shown(&name)),
+                range: self.base.map(|at| at + range.start..at + range.end),
+                children: Vec::new(),
+            });
+            match name.as_slice() {
+                b":method" => stream.method = value,
+                b":path" => stream.path = value,
+                b":status" => stream.status = value,
+                b"content-type" => stream.kind = value,
+                b"content-encoding" => stream.encoding = value,
+                _ => {}
+            }
+        }
+        if hpack.is_none() {
+            nodes.push(Node::note(
+                "(headers from here on cannot be read: a header block is damaged, cut off or too large)",
+            ));
+        }
+        nodes
+    }
+}
+
+/// Lists the frames of one direction and adds what they carry to `streams`.
+fn http2(data: &[u8], streams: &mut BTreeMap<u32, Stream>) -> Vec<Node> {
     const NAMES: [&str; 10] = [
         "DATA",
         "HEADERS",
@@ -566,49 +788,115 @@ fn http2(data: &[u8]) -> Vec<Node> {
         "CONTINUATION",
     ];
     let mut nodes = Vec::new();
+    let mut hpack = Some(Hpack { table: VecDeque::new(), size: 0, max_size: 4096, room: MAX_DECODED });
+    let mut open: Option<Block> = None;
     let mut pos = 0;
     if data.starts_with(H2_PREFACE) {
         pos = H2_PREFACE.len();
         nodes.push(Node::new("HTTP/2 connection preface", 0..pos));
     }
-    while pos + 9 <= data.len() && nodes.len() < MAX_NODES {
-        let h = &data[pos..pos + 9];
+    while let Some(h) = data.get(pos..pos + 9) {
+        if nodes.len() >= MAX_NODES {
+            nodes.push(Node::note(format!("(only the first {MAX_NODES} frames are decoded)")));
+            break;
+        }
         let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
         let (kind, flags) = (h[3], h[4]);
-        let stream = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
+        let mut stream = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
         let end = (pos + 9 + len).min(data.len());
-        let mut payload = &data[pos + 9..end];
-        let children = match kind {
-            0 => {
-                let mut at = pos + 9;
-                if flags & 8 != 0
-                    && let Some((&pad, rest)) = payload.split_first()
-                {
-                    payload = &rest[..rest.len().saturating_sub(pad as usize)];
-                    at += 1;
-                }
-                grpc(payload, at)
-                    .or_else(|| protobuf(payload, at, 0))
-                    .unwrap_or_else(|| if text(payload).is_some() { lines(payload, at) } else { Vec::new() })
-            }
-            1 | 9 => {
-                vec![Node::note("headers are HPACK compressed; export a .pcap and open it in Wireshark to read them")]
-            }
-            4 => payload
-                .as_chunks::<6>()
-                .0
-                .iter()
-                .take(64)
-                .map(|s| Node::note(format!("setting {} = {}", s[1], u32::from_be_bytes([s[2], s[3], s[4], s[5]]))))
-                .collect(),
-            _ => Vec::new(),
-        };
         let name = NAMES.get(kind as usize).copied().unwrap_or("UNKNOWN");
         let label = format!("HTTP/2 {name}, stream {stream}, {len} bytes, flags {flags:#04x}");
-        nodes.push(Node::new(label, pos..end).with(children));
+        let node = nodes.len();
+        nodes.push(Node::new(label, pos..end));
+
+        // The payload without its padding and the fixed fields before a header block.
+        let (mut from, mut to) = (pos + 9, pos + 9 + len);
+        if matches!(kind, 0 | 1 | 5) && flags & 8 != 0 && from < end {
+            to = to.saturating_sub(data[from] as usize);
+            from += 1;
+        }
+        from += match kind {
+            1 if flags & 0x20 != 0 => 5,
+            5 => 4,
+            _ => 0,
+        };
+        let payload = data.get(from..to.min(end)).unwrap_or_default();
         pos = end;
+        match kind {
+            0 => streams.entry(stream).or_default().body.extend(payload),
+            1 | 5 | 9 => {
+                if kind == 5 {
+                    // The headers are those of the promised stream.
+                    let id = data.get(from - 4..from).unwrap_or_default().iter().fold(0, |n, &b| n << 8 | u32::from(b));
+                    stream = id & 0x7fff_ffff;
+                }
+                if (kind == 9) != open.is_some() {
+                    hpack = None; // Part of a header block is missing.
+                }
+                let block = open.get_or_insert(Block { node, stream, base: Some(from), data: Vec::new() });
+                if kind == 9 {
+                    block.base = None;
+                }
+                block.data.extend(payload);
+                if flags & 4 != 0
+                    && let Some(block) = open.take()
+                {
+                    nodes[block.node].children = block.read(&mut hpack, streams);
+                }
+            }
+            4 => {
+                nodes[node].children = payload
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .take(64)
+                    .map(|s| Node::note(format!("setting {} = {}", s[1], u32::from_be_bytes([s[2], s[3], s[4], s[5]]))))
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    // The capture ended inside a header block: show what did arrive.
+    if let Some(block) = open {
+        nodes[block.node].children = block.read(&mut hpack, streams);
     }
     nodes
+}
+
+fn count(nodes: &[Node]) -> usize {
+    nodes.iter().map(|n| 1 + count(&n.children)).sum()
+}
+
+/// The body each stream carried, put back together from its DATA frames. Takes them out of `streams`,
+/// and leaves the method and path there to name the answers with.
+fn stream_bodies(side: &str, streams: &mut BTreeMap<u32, Stream>) -> Vec<(u32, Part)> {
+    let mut parts = Vec::new();
+    // Limits for all streams together: a connection can hold thousands.
+    let (mut room, mut fields, mut left_out) = (MAX_DECODED, 0, 0);
+    for (&id, s) in streams.iter_mut() {
+        let (kind, encoding) = (std::mem::take(&mut s.kind), std::mem::take(&mut s.encoding));
+        let body = std::mem::take(&mut s.body);
+        if body.is_empty() {
+            continue;
+        }
+        if parts.len() >= 200 || fields > 50_000 {
+            left_out += 1;
+            continue;
+        }
+        let wire = body.len();
+        let data = if room > 0 { decompress_all(&encoding, body, room) } else { body };
+        room = room.saturating_sub(data.len());
+        let what: String = format!("{} {} {}", s.method, s.path, s.status).trim().chars().take(200).collect();
+        let title = format!("Stream {id} {side}: {what} ({wire} bytes)");
+        let nodes = content(&data, &kind);
+        fields += count(&nodes);
+        parts.push((id, Part { title, data, nodes }));
+    }
+    if left_out > 0 {
+        let title = format!("({left_out} more {side}s with a body are not shown)");
+        parts.push((u32::MAX, Part { title, data: Vec::new(), nodes: Vec::new() }));
+    }
+    parts
 }
 
 /// Undoes permessage-deflate. The compressor's window carries over between messages.
@@ -705,7 +993,7 @@ mod tests {
         let out = as_text(&protobuf(PROTO, 0, 0).unwrap());
         assert_eq!(out, "1: 150\n2: \"hi\"\n3: message (3 bytes)\n  1: 150\n");
         let framed = [&[0, 0, 0, 0, PROTO.len() as u8], PROTO].concat();
-        assert!(as_text(&grpc(&framed, 0).unwrap()).starts_with("gRPC message, 12 bytes\n  1: 150"));
+        assert!(as_text(&grpc(&framed, false).unwrap()).starts_with("gRPC message, 12 bytes\n  1: 150"));
         let out = as_text(&dns(DNS_ANSWER).unwrap());
         assert!(out.contains("Question: a.io A") && out.contains("Answer: a.io A 127.0.0.1"), "{out}");
     }
@@ -724,12 +1012,131 @@ mod tests {
         assert_eq!(as_text(&parts[1].nodes), "{\n  \"a\": [\n    1,\n    2\n  ]\n}\n");
     }
 
+    fn frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
+        let len = (payload.len() as u32).to_be_bytes();
+        [&len[1..], &[kind, flags, 0, 0, 0, stream], payload].concat()
+    }
+
+    fn h2_parts(client: &[u8], server: &[u8]) -> Vec<Part> {
+        let flow = Flow { kind: "tls".into(), note: "h2".into(), ..Flow::default() };
+        let chunk = |from_client, data: &[u8]| Chunk { from_client, ms: 0, data: data.to_vec() };
+        decode(&flow, &[chunk(true, client), chunk(false, server)])
+    }
+
+    // RFC 7541, C.4: three requests, each using headers the ones before put in the table.
+    const BLOCKS: [&[u8]; 3] = [
+        b"\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff",
+        b"\x82\x86\x84\xbe\x58\x86\xa8\xeb\x10\x64\x9c\xbf",
+        b"\x82\x87\x85\xbf\x40\x88\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f\x89\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf",
+    ];
+
+    /// The RFC's blocks as plain HEADERS, padded with a priority, and split over CONTINUATION frames.
+    fn requests() -> Vec<u8> {
+        let padded = [&[3, 0, 0, 0, 0, 16], BLOCKS[1], &[0; 3]].concat();
+        [
+            H2_PREFACE.to_vec(),
+            frame(1, 5, 1, BLOCKS[0]),
+            frame(1, 0x2d, 3, &padded),
+            frame(1, 1, 5, &BLOCKS[2][..7]),
+            frame(9, 0, 5, &BLOCKS[2][7..9]),
+            frame(9, 4, 5, &BLOCKS[2][9..]),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn http2_headers_are_readable() {
+        let data = requests();
+        let parts = h2_parts(&data, b"");
+        let nodes = &parts[0].nodes;
+        let labels = |n: &Node| n.children.iter().map(|c| c.label.clone()).collect::<Vec<_>>();
+        let common = [":method: GET", ":scheme: http", ":path: /", ":authority: www.example.com"];
+        assert_eq!(labels(&nodes[1]), common);
+        assert_eq!(labels(&nodes[2]), [&common[..], &["cache-control: no-cache"]].concat());
+        assert_eq!(&data[nodes[2].children[4].range.clone().unwrap()], &BLOCKS[1][4..]);
+        let last = [":method: GET", ":scheme: https", ":path: /index.html", common[3], "custom-key: custom-value"];
+        assert_eq!(labels(&nodes[3]), last);
+
+        // Without TLS there is no note, only the client's preface.
+        let flow = Flow { kind: "tcp".into(), ..Flow::default() };
+        let chunk = |from_client, data| Chunk { from_client, ms: 0, data };
+        let parts = decode(&flow, &[chunk(true, requests()), chunk(false, frame(1, 4, 1, b"\x88"))]);
+        assert!(as_text(&parts[1].nodes).ends_with("\n  :status: 200\n"));
+
+        // Without the first block the later ones must not show made-up headers.
+        let text =
+            as_text(&http2(&[frame(1, 4, 3, BLOCKS[1]), frame(1, 4, 5, &[0x82])].concat(), &mut BTreeMap::new()));
+        assert!(text.contains(":path: /") && !text.contains(":authority"), "{text}");
+        assert_eq!((text.matches("cannot be read").count(), text.matches(":method").count()), (2, 1), "{text}");
+    }
+
+    #[test]
+    fn grpc_split_over_frames_is_joined() {
+        let message = [&[0, 0, 0, 0, PROTO.len() as u8], PROTO].concat();
+        let start = b"\x83\x04\x06/a.B/C\x0f\x10\x10application/grpc"; // POST, path, content-type
+        let client = [
+            frame(1, 4, 1, start),
+            frame(1, 4, 3, start),
+            frame(0, 0, 1, &message[..3]),
+            frame(0, 0, 3, &message[..9]),
+            frame(0, 8, 1, &[&[2], &message[3..], &[0; 2]].concat()),
+        ]
+        .concat();
+        let parts = h2_parts(&client, &[frame(1, 4, 1, b"\x88"), frame(0, 1, 1, b"hi")].concat());
+        let titles: Vec<_> = parts[2..].iter().map(|p| p.title.as_str()).collect();
+        let wanted = [
+            "1 request: POST /a.B/C (17 bytes)",
+            "1 response: POST /a.B/C 200 (2 bytes)",
+            "3 request: POST /a.B/C (9 bytes)",
+        ];
+        assert_eq!(titles, wanted.map(|t| format!("Stream {t}")));
+        assert_eq!(parts[2].data, message);
+        assert!(as_text(&parts[2].nodes).starts_with("gRPC message, 12 bytes\n  1: 150\n  2: \"hi\""));
+        assert_eq!(as_text(&parts[4].nodes), "gRPC message, 4 of 12 bytes captured\n");
+        // gRPC-Web in base64 is text, not a cut-off message.
+        assert_eq!(as_text(&content(b"AAAAAAcKBXdvcmxk", "application/grpc-web-text")), "AAAAAAcKBXdvcmxk\n");
+    }
+
+    #[test]
+    fn http2_expansion_is_capped() {
+        // One 8000-byte header in the table, then a million one-byte references to it.
+        let mut block = b"\x3f\xe1\x7f\x40\x01a\x7f\xc1\x3d".to_vec();
+        block.extend([b'v'; 8000]);
+        block.resize(1_000_000, 0xbe);
+        let nodes = http2(&frame(1, 4, 1, &block), &mut BTreeMap::new());
+        let shown: usize = nodes[0].children.iter().map(|n| n.label.len()).sum();
+        assert!((MAX_DECODED / 2..=MAX_DECODED).contains(&shown), "{shown}");
+
+        // Many streams of compressed zeros share one limit.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&vec![0; 8 << 20]).unwrap();
+        let gz = gz.finish().unwrap();
+        let mut data = Vec::new();
+        for id in 0..250 {
+            data.extend(frame(1, 4, id, b"\x0f\x0b\x04gzip"));
+            data.extend(frame(0, 1, id, &gz));
+        }
+        let parts = h2_parts(&data, b"");
+        assert!(parts[2..].iter().map(|p| p.data.len()).sum::<usize>() < MAX_DECODED + 250 * gz.len());
+        assert!(parts.last().unwrap().title.contains("50 more requests"), "{}", parts.last().unwrap().title);
+    }
+
     #[test]
     fn hostile_input_never_panics() {
         let hello = b"\x16\x03\x01\x00\x2f\x01\x00\x00\x2b\x03\x03................................\x00\x00\x02\x13\x01\x01\x00\x00\x00";
         let ws = b"HTTP/1.1 101 X\r\n\r\n\xc1\x85\x01\x02\x03\x04abcde\x82\x7f\xff\xff\xff\xff\xff\xff\xff\xff";
         let h2 = [H2_PREFACE, b"\x00\x00\x05\x00\x08\x00\x00\x00\x01\xffabcd"].concat();
-        for sample in [PROTO, DNS_ANSWER, hello, ws, &h2, b"a=1&b=%zz&c=%", b"{\"a\":\"\\"] {
+        // Every byte of real HTTP/2 traffic replaced by the values most likely to break a length or an index.
+        let push = frame(5, 12, 1, b"\x01\0\0\0\x02\x82\0");
+        let real = [requests(), push, frame(0, 9, 1, b"\x02\0\0\0\0\x01a\0\0")].concat();
+        for at in 0..real.len() {
+            for byte in [0, 1, 0x1f, 0x3f, 0x40, 0x7f, 0x80, 0xbf, 0xff] {
+                let mut data = real.clone();
+                data[at] = byte;
+                h2_parts(&data, &data[at..]);
+            }
+        }
+        for sample in [PROTO, DNS_ANSWER, hello, ws, &h2, &real, b"a=1&b=%zz&c=%", b"{\"a\":\"\\"] {
             for cut in 0..=sample.len() {
                 for data in [&sample[..cut], &sample[cut..]] {
                     for kind in ["http", "tcp", "udp"] {
@@ -737,6 +1144,7 @@ mod tests {
                         let chunk = Chunk { from_client: true, ms: 0, data: data.to_vec() };
                         decode(&flow, &[chunk]);
                     }
+                    h2_parts(data, data);
                     content(data, "application/x-www-form-urlencoded");
                     content(data, "application/grpc");
                     dns(data);

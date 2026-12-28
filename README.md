@@ -10,8 +10,9 @@ with a window and a command line.
 - **HTTP and HTTPS proxy** on `127.0.0.1:8080`. Requests and responses are kept byte for byte.
 - **SOCKS5** on the same port, for TCP and UDP to any number of servers.
 - **TCP, TLS and UDP forwarders** for apps without proxy settings. TLS is decrypted in the middle.
-- **Decoders** with a field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames,
-  gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, JSON, form data, gzip, deflate, Brotli and Zstandard.
+- **Decoders** with a field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames
+  and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, JSON, form data, gzip, deflate, Brotli
+  and Zstandard.
 - **Hold** a request, edit it, then forward or drop it. **Resend** a captured request with changes.
 - **Export to `.pcap`** to use Wireshark's decoders on the decrypted traffic.
 
@@ -65,8 +66,8 @@ user folder.
 
 ## Limits
 
-- The HTTP proxy speaks HTTP/1.1. HTTP/2 clients that cannot fall back (gRPC) are passed through as a stream and
-  decoded frame by frame; their headers stay compressed (open the `.pcap` in Wireshark to read them).
+- The HTTP proxy speaks HTTP/1.1. HTTP/2 clients that cannot fall back (gRPC) are passed through as a stream:
+  their headers and messages are decoded, but cannot be held or resent.
 - Held requests are HTTP only. Uploads sent in chunks are forwarded without being held.
 - No transparent mode: an app without proxy settings needs a forwarder per target.
 - SOCKS5 has no passwords, no `BIND` and no fragmented datagrams, and it answers "connected" before it has reached
