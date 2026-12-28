@@ -12,7 +12,7 @@ rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "
 ring = "0.17.14"
 ruzstd = "0.9.1"
 time = "0.3.55"
-tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.12"
 

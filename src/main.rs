@@ -4,6 +4,7 @@
 // keeps the binary small and cross-compiles cleanly; aws-lc-rs is the upgrade.
 #![allow(deprecated)]
 
+mod android;
 mod browser;
 mod ca;
 mod decode;
@@ -30,13 +31,15 @@ const HELP: &str = "sharkhook - see, decode and resend the traffic of the apps y
   sharkhook run                 proxy without a window
   sharkhook browser [URL...]    proxy and a browser set up to use it, until you close the browser
   sharkhook browser --download  fetch Google's Chrome for Testing, for when no browser is installed
+  sharkhook android             proxy, with an Android device connected over ADB pointed at it
+  sharkhook android --off       put such a device back after a crash or an unplugged cable
   sharkhook list [TEXT]         captured flows
   sharkhook show ID             decoded view of one flow
   sharkhook resend ID           send an HTTP request again
   sharkhook pcap FILE [ID...]   export for Wireshark (holds decrypted secrets)
   sharkhook ca                  path of the certificate to trust
 
-Listeners (window, run and browser):
+Listeners (window, run, browser and android):
   --listen ADDR                HTTP, HTTPS and SOCKS5 proxy, default 127.0.0.1:8080 ('none' for no proxy);
                                for browser, any free port
   --tcp PORT=HOST:PORT         forward TCP and record it
@@ -46,6 +49,7 @@ Listeners (window, run and browser):
 Other options:
   --project DIR                where flows are kept
   --insecure                   accept any server certificate
+  --serial SERIAL              android: which device, when several are connected
   --raw client|server          show: print the captured bytes of one side
   --file FILE                  resend: send the bytes in FILE instead
 
@@ -61,6 +65,8 @@ struct Options {
     download: bool,
     raw: Option<String>,
     file: Option<PathBuf>,
+    serial: Option<String>,
+    off: bool,
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Error>> {
@@ -83,6 +89,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
             "--download" => o.download = true,
             "--raw" => o.raw = Some(value()?),
             "--file" => o.file = Some(value()?.into()),
+            "--serial" => o.serial = Some(value()?),
+            "--off" => o.off = true,
             "-h" | "--help" => o.words.insert(0, "help".into()),
             _ if a.starts_with('-') => return Err(format!("unknown option {a}; see sharkhook --help").into()),
             _ => o.words.push(a),
@@ -128,7 +136,10 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
             let _inside = runtime.enter();
             // A port in use is shown in the window instead of closing it.
             let problem = start(&proxy, o.listen.as_deref(), o.forwards).err().map(|e| e.to_string());
-            gui::run(proxy, runtime.handle().clone(), home()?, problem)?;
+            let android = Arc::new(android::Android::new(&home()?));
+            let _put_back = android::PutBack(android.clone());
+            let problem = problem.or_else(|| android.left_behind());
+            gui::run(proxy, android, runtime.handle().clone(), home()?, problem)?;
         }
         "browser" if o.download => runtime.block_on(async {
             let offer = browser::lookup().await?;
@@ -153,7 +164,8 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
             writeln!(out, "{} uses the proxy on {addr}\nproject: {}", program.display(), proxy.store.dir.display())?;
             browser::run(&program, addr, &proxy.ca.key_hash(), &proxy.store.dir, &o.words[1..])?;
         }
-        "run" => {
+        "android" if o.off => writeln!(out, "{}", android::Android::new(&home()?).off(o.serial.as_deref())?)?,
+        "run" | "android" => {
             let proxy = open_proxy(&o)?;
             runtime.block_on(async {
                 start(&proxy, o.listen.as_deref(), o.forwards)?;
@@ -166,7 +178,21 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
                 writeln!(out, "certificate: {}", proxy.ca.path.display())?;
                 writeln!(out, "project: {}", proxy.store.dir.display())?;
                 out.flush()?;
-                std::future::pending::<Result<(), Box<dyn Error>>>().await
+                if word == "run" {
+                    return std::future::pending::<Result<(), Box<dyn Error>>>().await;
+                }
+                // First, so that Ctrl-C during the change waits for it and then undoes it.
+                let stop = android::told_to_stop()?;
+                let at = proxy.http_addr().ok_or("android needs the HTTP proxy; leave out --listen none")?;
+                let android = Arc::new(android::Android::new(&home()?));
+                let put_back = android::PutBack(android.clone());
+                writeln!(out, "\n{}\n", android.start(o.serial.as_deref(), at, &proxy.ca.path)?)?;
+                out.flush()?;
+                stop.await;
+                let said = android.stop();
+                std::mem::forget(put_back);
+                writeln!(out, "{}", said?)?;
+                Ok(())
             })?;
         }
         "list" | "show" | "resend" | "pcap" => {

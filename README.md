@@ -9,10 +9,11 @@ with a window and a command line.
 
 - **HTTP and HTTPS proxy** on `127.0.0.1:8080`. Requests and responses are kept byte for byte.
 - **SOCKS5** on the same port, for TCP and UDP to any number of servers.
+- **Android devices** connected over ADB: one command or button points them here and puts them back afterwards.
 - **TCP, TLS and UDP forwarders** for apps without proxy settings. TLS is decrypted in the middle.
 - **Decoders** with a field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames
-  and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, JSON, form data, gzip, deflate, Brotli
-  and Zstandard.
+  and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, ADB (Android
+  Debug Bridge) with its shell and file streams, JSON, form data, gzip, deflate, Brotli and Zstandard.
 - **Hold** a request, edit it, then forward or drop it. **Resend** a captured request with changes.
 - **Export to `.pcap`** to use Wireshark's decoders on the decrypted traffic.
 
@@ -52,11 +53,56 @@ For an app without proxy settings, add a forwarder and point the app at its loca
 sharkhook run --tcp 9000=db.internal:5432 --udp 5300=10.0.0.1:53 --tls 8443=broker.example:8883
 ```
 
+### Android
+
+Turn on USB debugging on the device, connect it, then press **Android** in the window or run:
+
+```sh
+sharkhook android                 # --serial SERIAL when several devices are connected
+```
+
+This needs `adb` from Android's platform-tools (on `PATH`, in `ANDROID_HOME`, or in the usual SDK folder). It forwards
+a port with `adb reverse`, sets the device's HTTP proxy, copies the certificate to its Download folder as
+`sharkhook-ca.crt`, and prints how to install it.
+
+**Stop SharkHook before you unplug the device.** Ctrl-C, closing the window, stopping the proxy or **Undo** put back
+the proxy the device had. Until then a device without SharkHook has no internet. After a crash or an unplugged cable,
+connect it again and run `sharkhook android --off`. A device whose proxy could not be put back exactly (a proxy
+script, or exceptions set by an administrator) is refused and left unchanged.
+
+What it cannot show you:
+
+- Apps built for Android 7 or newer ignore certificates that a user installed. Exceptions: apps whose own settings
+  allow them (usually debug builds), and rooted devices or emulators with the certificate in the system store.
+- Apps that pin their certificate refuse the connection.
+- Apps that ignore the system proxy, and QUIC (HTTP/3), do not pass through SharkHook.
+
+### ADB itself
+
+To see what tools and a device say to each other, put a forwarder in between. They are recognised and decoded:
+messages in order, then the bytes of each `shell:`, `sync:` or other stream put together.
+
+```sh
+# adb and its server
+adb start-server
+sharkhook run --tcp 5038=127.0.0.1:5037
+adb -P 5038 shell id
+
+# the server and the device
+adb tcpip 5555                    # opens ADB to the device's network; end with: adb usb
+sharkhook run --tcp 15555=192.168.1.20:5555
+adb connect 127.0.0.1:15555
+```
+
+Wireless debugging with a pairing code (Android 11 and newer) is encrypted with keys only `adb` and the device have.
+It cannot be decoded. USB is not captured either; the first example shows those commands on their way to the server.
+
 ## Command line
 
 ```
 sharkhook run                 proxy without a window
 sharkhook browser [URL...]    proxy and test browser, until you close the browser
+sharkhook android             proxy for an Android device (--off puts the device back)
 sharkhook list [TEXT]         captured flows
 sharkhook show ID             decoded view of one flow
 sharkhook resend ID           send an HTTP request again (--file to send your own bytes)
