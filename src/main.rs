@@ -20,7 +20,7 @@ use std::{
     sync::Arc,
 };
 
-use proxy::{Mode, Proxy, forward_spec};
+use proxy::{DEFAULT_LISTEN, Mode, Proxy, forward_spec};
 use store::Store;
 
 const HELP: &str = "sharkhook - see, decode and resend the traffic of the apps you test
@@ -102,7 +102,7 @@ fn open_proxy(o: &Options) -> Result<Arc<Proxy>, Box<dyn Error>> {
 
 /// Starts every listener asked for. Must run inside the tokio runtime.
 fn start(proxy: &Arc<Proxy>, listen: Option<&str>, forwards: Vec<(String, Mode)>) -> Result<(), Box<dyn Error>> {
-    let http = listen.unwrap_or("127.0.0.1:8080");
+    let http = listen.unwrap_or(DEFAULT_LISTEN);
     let http = (http != "none").then(|| (http.to_string(), Mode::Http));
     for (addr, mode) in http.into_iter().chain(forwards) {
         proxy.listen(&addr, mode).map_err(|e| format!("cannot listen on {addr}: {e}"))?;

@@ -100,10 +100,11 @@ impl Ca {
         Ok(config)
     }
 
-    /// Base64 SHA-256 of the key in every certificate we hand out. A Chromium test browser
-    /// started with it accepts them without installing anything on the system.
+    /// Base64 SHA-256 of the CA key, which is in every chain we hand out. A Chromium test browser
+    /// started with it accepts them without installing anything on the system, and still does
+    /// when SharkHook is restarted (the leaf key is new each time).
     pub fn key_hash(&self) -> String {
-        let spki = self.leaf_key.subject_public_key_info();
+        let spki = self.issuer.key().subject_public_key_info();
         base64(ring::digest::digest(&ring::digest::SHA256, &spki).as_ref())
     }
 }

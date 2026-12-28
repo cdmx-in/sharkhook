@@ -4,8 +4,8 @@ use std::{
     io,
     net::SocketAddr,
     ops::Range,
-    path::PathBuf,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Child, Command},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -16,7 +16,7 @@ use tokio::runtime::Handle;
 use crate::{
     decode::{self, Node, Part},
     pcap,
-    proxy::{Mode, Proxy, forward_spec},
+    proxy::{DEFAULT_LISTEN, Mode, Proxy, forward_spec},
     store::{Flow, joined},
     wire::Head,
 };
@@ -152,20 +152,29 @@ fn wire_bytes(edit: &str, original: &[u8], fix_length: bool) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn open_browser(proxy: SocketAddr, key_hash: &str, profile: PathBuf) -> io::Result<()> {
+fn open_browser(proxy: SocketAddr, key_hash: &str, own_profile: PathBuf) -> io::Result<Child> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if cfg!(windows) {
         for base in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
             let Some(base) = std::env::var_os(base).map(PathBuf::from) else { continue };
             candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
             candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+            candidates.push(base.join(r"Chromium\Application\chrome.exe"));
         }
     } else {
-        let names = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"];
-        candidates.extend(names.map(PathBuf::from));
+        let names = "google-chrome google-chrome-stable chromium chromium-browser microsoft-edge microsoft-edge-stable";
+        candidates.extend(names.split(' ').map(PathBuf::from));
     }
+    // Ubuntu's Chromium is a snap, which may not use hidden folders such as ~/.sharkhook.
+    let snap_home = std::env::home_dir().filter(|_| Path::new("/snap/bin/chromium").exists());
     let ip = if proxy.ip().is_unspecified() { "127.0.0.1".to_string() } else { proxy.ip().to_string() };
-    let started = candidates.into_iter().any(|browser| {
+    let started = candidates.into_iter().find_map(|browser| {
+        let profile = match &snap_home {
+            Some(home) if browser.to_string_lossy().starts_with("chromium") => {
+                &home.join("snap/chromium/common/sharkhook-profile")
+            }
+            _ => &own_profile,
+        };
         Command::new(browser)
             .arg(format!("--proxy-server={ip}:{}", proxy.port()))
             .arg("--proxy-bypass-list=<-loopback>")
@@ -173,9 +182,9 @@ fn open_browser(proxy: SocketAddr, key_hash: &str, profile: PathBuf) -> io::Resu
             .arg(format!("--ignore-certificate-errors-spki-list={key_hash}"))
             .args(["--no-first-run", "--no-default-browser-check", "about:blank"])
             .spawn()
-            .is_ok()
+            .ok()
     });
-    if started { Ok(()) } else { Err(io::Error::other("no Chrome, Chromium or Edge found")) }
+    started.ok_or_else(|| io::Error::other("no Chrome, Chromium or Edge found"))
 }
 
 fn tree(ui: &mut egui::Ui, nodes: &[Node], depth: usize, field: &mut Option<Range<usize>>, jump: &mut bool) {
@@ -247,13 +256,35 @@ impl Gui {
                     if ui.button("Open test browser").clicked() {
                         let profile = self.proxy.store.dir.join("browser-profile");
                         match open_browser(addr, &self.proxy.ca.key_hash(), profile) {
-                            Ok(()) => self.say("Browser started. Its traffic appears on the left."),
+                            Ok(mut browser) => {
+                                self.say("Browser started. Its traffic appears on the left.");
+                                let message = self.message.clone();
+                                std::thread::spawn(move || {
+                                    if let Ok(status) = browser.wait()
+                                        && !status.success()
+                                    {
+                                        *message.lock().unwrap() = format!("The test browser stopped ({status}).");
+                                    }
+                                });
+                            }
                             Err(e) => self.say(e.to_string()),
                         }
                     }
                 }
                 None => {
                     ui.colored_label(Color32::LIGHT_RED, "no HTTP proxy running");
+                    if ui.button("Start proxy").clicked() {
+                        let _inside = self.runtime.enter();
+                        // Any free port when the usual one is taken.
+                        let started = self
+                            .proxy
+                            .listen(DEFAULT_LISTEN, Mode::Http)
+                            .or_else(|_| self.proxy.listen("127.0.0.1:0", Mode::Http));
+                        self.say(match started {
+                            Ok(addr) => format!("Listening on {addr}"),
+                            Err(e) => format!("Cannot start the proxy: {e}"),
+                        });
+                    }
                 }
             }
             ui.separator();
@@ -319,6 +350,8 @@ impl Gui {
                 }
                 ui.separator();
             }
+        });
+        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("kind").selected_text(self.forward_kind.to_uppercase()).show_ui(ui, |ui| {
                 for kind in ["tcp", "tls", "udp"] {
                     ui.selectable_value(&mut self.forward_kind, kind, kind.to_uppercase());
