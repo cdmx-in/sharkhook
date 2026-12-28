@@ -7,7 +7,7 @@
   <img alt="Windows and Linux" src="https://img.shields.io/badge/runs_on-Windows_%7C_Linux-0A666B?style=flat-square">
   <img alt="HTTP, HTTPS, SOCKS5, TCP and UDP" src="https://img.shields.io/badge/HTTP_%C2%B7_HTTPS_%C2%B7_SOCKS5_%C2%B7_TCP_%C2%B7_UDP-16998A?style=flat-square">
   <img alt="One file, under 10 MB" src="https://img.shields.io/badge/one_file-under_10_MB-6FD3C1?style=flat-square">
-  <img alt="Private preview" src="https://img.shields.io/badge/status-private_preview-D9730D?style=flat-square">
+  <img alt="Test version" src="https://img.shields.io/badge/status-test_version-D9730D?style=flat-square">
 </p>
 
 <p align="center">
@@ -359,3 +359,6 @@ The window uses [Atkinson Hyperlegible Next and Mono](https://www.brailleinstitu
 License 1.1) and [Phosphor](https://phosphoricons.com/) icons (MIT). Only the characters it needs are inside the
 program; other scripts use the fonts of your system. The licences are in `assets/fonts`, the design in
 [docs/design.md](docs/design.md).
+
+`sharkhook licenses` prints the licences of everything inside the program; the same text is in
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
