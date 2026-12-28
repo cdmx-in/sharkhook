@@ -1,6 +1,7 @@
 //! The window: flows on the left, decoded fields and bytes on the right.
 
 use std::{
+    io,
     net::SocketAddr,
     ops::Range,
     path::PathBuf,
@@ -13,11 +14,12 @@ use eframe::egui::{self, Color32, FontId, RichText, TextFormat, text::LayoutJob}
 use tokio::runtime::Handle;
 
 use crate::{
+    android::{self, Android},
     browser::{self, Offer},
     decode::{self, Node, Part},
     pcap,
     proxy::{DEFAULT_LISTEN, Mode, Proxy, forward_spec},
-    store::{Flow, joined},
+    store::{Flow, joined, warn},
     transparent,
     wire::Head,
 };
@@ -60,9 +62,21 @@ struct Gui {
     /// A browser that can be downloaded, shown until the user answers.
     offer: Arc<Mutex<Option<Offer>>>,
     home: PathBuf,
+    android: Arc<Android>,
+    android_open: bool,
+    android_serial: String,
+    android_text: Arc<Mutex<String>>,
+    /// The user was told that a device could not be put back, and closes the window anyway.
+    close_anyway: bool,
 }
 
-pub fn run(proxy: Arc<Proxy>, runtime: Handle, home: PathBuf, problem: Option<String>) -> Result<(), eframe::Error> {
+pub fn run(
+    proxy: Arc<Proxy>,
+    android: Arc<Android>,
+    runtime: Handle,
+    home: PathBuf,
+    problem: Option<String>,
+) -> Result<(), eframe::Error> {
     #[cfg(windows)]
     hide_own_console();
     let gui = Gui {
@@ -88,6 +102,11 @@ pub fn run(proxy: Arc<Proxy>, runtime: Handle, home: PathBuf, problem: Option<St
         tshark: Arc::default(),
         offer: Arc::default(),
         home,
+        android,
+        android_open: false,
+        android_serial: String::new(),
+        android_text: Arc::default(),
+        close_anyway: false,
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
@@ -341,8 +360,88 @@ impl Gui {
                     });
                 }
             });
+            if ui.button("Android").clicked() {
+                self.android_open = true;
+            }
             ui.label(self.message.lock().unwrap().as_str());
         });
+    }
+
+    /// Runs adb away from the window and shows what it said.
+    fn adb(&self, job: impl FnOnce(&Android) -> io::Result<String> + Send + 'static) {
+        let (android, text) = (self.android.clone(), self.android_text.clone());
+        *text.lock().unwrap() = "Working...".into();
+        std::thread::spawn(move || {
+            let said = job(&android).unwrap_or_else(|e| e.to_string());
+            *text.lock().unwrap() = said;
+        });
+    }
+
+    fn android(&mut self, ctx: &egui::Context) {
+        let serials = self.android.serials();
+        // Closing the window ends the proxy, so the devices go first.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.close_anyway
+            && serials.as_ref().is_none_or(|s| !s.is_empty())
+            && let Err(e) = self.android.stop()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            *self.android_text.lock().unwrap() = format!("{e}\n\nClose the window again to leave it like this.");
+            (self.android_open, self.close_anyway) = (true, true);
+        }
+        let mut open = self.android_open;
+        egui::Window::new("Android device").open(&mut open).default_pos([500.0, 60.0]).default_width(720.0).show(
+            ctx,
+            |ui| {
+                ui.label("Sends the web traffic of a device connected over ADB (USB debugging) here.");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.android_serial)
+                            .hint_text("serial number, if several")
+                            .desired_width(200.0),
+                    );
+                    let wanted = Some(self.android_serial.trim().to_string()).filter(|s| !s.is_empty());
+                    let http = self.proxy.http_addr();
+                    let start = egui::Button::new("Start capturing");
+                    if ui.add_enabled(serials.is_some() && http.is_some(), start).clicked()
+                        && let Some(at) = http
+                    {
+                        self.close_anyway = false;
+                        let certificate = self.proxy.ca.path.clone();
+                        let stop = {
+                            let _inside = self.runtime.enter();
+                            android::told_to_stop()
+                        };
+                        match stop {
+                            Ok(stop) => {
+                                let android = self.android.clone();
+                                self.runtime.spawn(async move {
+                                    stop.await;
+                                    if let Err(e) = android.stop() {
+                                        warn(e);
+                                    }
+                                    std::process::exit(1);
+                                });
+                                self.adb(move |a| a.start(wanted.as_deref(), at, &certificate));
+                            }
+                            Err(e) => self.say(format!("Cannot watch for Ctrl-C: {e}")),
+                        }
+                    } else if ui.add_enabled(serials.is_some(), egui::Button::new("Undo")).clicked() {
+                        self.adb(move |a| a.off(wanted.as_deref()));
+                    }
+                });
+                if let Some(s) = serials.filter(|s| !s.is_empty()) {
+                    ui.colored_label(
+                        Color32::YELLOW,
+                        format!("Capturing {}. Undo before you unplug it.", s.join(", ")),
+                    );
+                }
+                ui.separator();
+                let text = self.android_text.lock().unwrap().clone();
+                ui.label(if text.is_empty() { android::LIMITS } else { &text });
+            },
+        );
+        self.android_open = open;
     }
 
     fn listeners(&mut self, ui: &mut egui::Ui) {
@@ -355,6 +454,10 @@ impl Gui {
                     ui.colored_label(Color32::LIGHT_RED, "other machines can use this");
                 }
                 if ui.small_button("stop").clicked() {
+                    if Some(addr) == self.proxy.http_addr() && self.android.serials() != Some(Vec::new()) {
+                        self.android_open = true;
+                        self.adb(Android::stop);
+                    }
                     self.proxy.stop(addr, udp);
                 }
                 ui.separator();
@@ -614,6 +717,7 @@ impl eframe::App for Gui {
         if let Some(id) = self.open_flow.lock().unwrap().take() {
             (self.selected, self.part, self.field, self.tab) = (Some(id), 0, None, Tab::Decoded);
         }
+        self.android(&ui.ctx().clone());
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("listeners").show(ui, |ui| self.listeners(ui));
         egui::Panel::left("flows").resizable(true).default_size(470.0).show(ui, |ui| self.flows(ui));

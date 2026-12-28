@@ -1,6 +1,8 @@
 //! Turns captured bytes into a tree of fields, each tied to the bytes it came from.
 //! All input is hostile: every read is bounds checked and every expansion is capped.
 
+mod adb;
+
 use std::{
     collections::{BTreeMap, VecDeque},
     io::Read,
@@ -73,6 +75,9 @@ pub fn decode(flow: &Flow, chunks: &[Chunk]) -> Vec<Part> {
             let title = format!("({} more datagrams are not shown)", chunks.len() - SHOWN);
             parts.push(Part { title, data: Vec::new(), nodes: Vec::new() });
         }
+        return parts;
+    }
+    if let Some(parts) = adb::decode(chunks) {
         return parts;
     }
     let (mut parts, mut bodies, mut streams) = (Vec::new(), Vec::new(), BTreeMap::new());
