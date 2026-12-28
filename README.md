@@ -74,7 +74,8 @@ cargo install sharkhook --locked
    look inside.
 
 For another app, set its HTTP and HTTPS proxy to `127.0.0.1:8080` and make it trust the certificate printed by
-`sharkhook ca` (also at `http://127.0.0.1:8080/ca.pem`).
+`sharkhook ca` (also at `http://127.0.0.1:8080/ca.pem`). With the `curl.exe` that comes with Windows, also pass
+`--ssl-no-revoke`: it looks for a revocation list, which SharkHook's certificates do not have.
 
 <a name="test-browser"></a>
 <details>
@@ -337,7 +338,10 @@ sharkhook --help              Everything else
 - SOCKS5 has no passwords, no `BIND` and no fragmented datagrams, and it answers "connected" before it has reached
   the server. If neither side sends anything for 0.3 seconds, SharkHook connects to see whether the server speaks
   first; when the client then does, that connection is dropped and a new one is made.
-- Server certificates are checked; `--insecure` turns that off for test servers.
+- Server certificates are checked against Mozilla's list and the ones this computer trusts, so a company gateway or
+  antivirus program that signs HTTPS again does not stop SharkHook. `--insecure` turns the check off for test servers.
+- On Windows, when a server refuses an upload and drops the connection without reading it, Windows throws the server's
+  answer away, and SharkHook shows 502.
 - Each flow keeps the first 16 MiB, and a project 10 GiB; traffic past that is forwarded but not recorded. Start a new
   one with `--project`.
 - At most 100 requests are held at a time, and requests over 256 KiB can be held but not edited.

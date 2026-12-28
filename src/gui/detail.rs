@@ -301,6 +301,7 @@ impl Fields {
                     }
                 }
                 response.context_menu(|ui| {
+                    ui.set_width(180.0);
                     if item(ui, false, icon::COPY, "Copy this line").clicked() {
                         ui.ctx().copy_text(row.node.label.clone());
                         ui.close();

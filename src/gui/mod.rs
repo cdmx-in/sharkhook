@@ -40,6 +40,8 @@ use widgets::{Look, Notices, Tone, button, choice, field, grip, item, menu, swit
 const BOTH: f32 = 1000.0;
 /// From this width on, the toolbar has words.
 const WORDS: f32 = 1240.0;
+/// A screen lower than this, in points, has no room for the usual window with its title and the task bar.
+const LOW_SCREEN: f32 = 900.0;
 
 /// What every part of the window needs.
 struct App {
@@ -78,6 +80,8 @@ struct Gui {
     /// The user was told that a device could not be put back, and closes the window anyway.
     close_anyway: bool,
     typing: bool,
+    /// Whether the window has been fitted to the screen.
+    fitted: bool,
 }
 
 pub fn run(
@@ -272,6 +276,7 @@ impl Gui {
             android_serial: String::new(),
             close_anyway: false,
             typing: false,
+            fitted: false,
         }
     }
 
@@ -547,6 +552,12 @@ impl Gui {
 
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        // It opens 800 points high, which on a lower screen runs under the task bar.
+        if !std::mem::replace(&mut self.fitted, true)
+            && ui.ctx().input(|i| i.viewport().monitor_size).is_some_and(|screen| screen.y < LOW_SCREEN)
+        {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
         self.draw(ui);
     }
 }

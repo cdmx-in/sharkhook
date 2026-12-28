@@ -14,7 +14,7 @@ TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu")
 
 
 def cargo(*args):
-    return subprocess.run(("cargo", *args), cwd=ROOT, check=True, stdout=subprocess.PIPE, universal_newlines=True).stdout
+    return subprocess.run(("cargo", *args), cwd=ROOT, check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout
 
 
 # The libraries linked into either program: not build tools, not tests.
@@ -45,7 +45,7 @@ for p in sorted(packages, key=lambda p: (p["name"], p["version"])):
     files = sorted(f for f in folder.iterdir()
                    if f.is_file() and f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")))
     for f in files:
-        text = f.read_text(errors="replace")
+        text = f.read_text(encoding="utf-8", errors="replace")
         add(text, name)
         if "Apache License" in text and "TERMS AND CONDITIONS" in text:
             apache = apache or text
@@ -63,15 +63,15 @@ for name, licence, p in bare:
         found = [f for q in near for f in pathlib.Path(q["manifest_path"]).parent.glob("LICENSE*")]
         if not found:
             sys.exit(f"no licence text for {name} ({licence}): add one to scripts/notices.py")
-        add(found[0].read_text(errors="replace"), name)
+        add(found[0].read_text(encoding="utf-8", errors="replace"), name)
 
 std = "The Rust standard library: MIT OR Apache-2.0, copyright The Rust Project contributors"
 add((ROOT / "LICENSE").read_text(), "SharkHook")
 add(apache, "the Rust standard library")
-add((ROOT / "assets" / "mingw-w64.txt").read_text(), "the mingw-w64 runtime (Windows program only)")
+add((ROOT / "assets" / "mingw-w64.txt").read_text(encoding="utf-8"), "the mingw-w64 runtime (Windows program only)")
 for font, who in (("ui-OFL", "Atkinson Hyperlegible Next"), ("mono-OFL", "Atkinson Hyperlegible Mono"),
                   ("icons-MIT", "Phosphor icons")):
-    add((ROOT / "assets" / "fonts" / f"{font}.txt").read_text(errors="replace"), who)
+    add((ROOT / "assets" / "fonts" / f"{font}.txt").read_text(encoding="utf-8", errors="replace"), who)
 
 out = [
     "SharkHook is under the Apache License, Version 2.0.",
@@ -88,8 +88,8 @@ for text, who in texts.values():
 out = "\n".join(out) + "\n"
 
 if "--check" in sys.argv:
-    if not OUT.exists() or OUT.read_text() != out:
+    if not OUT.exists() or OUT.read_text(encoding="utf-8") != out:
         sys.exit("THIRD-PARTY-NOTICES.txt is out of date: run scripts/notices.py and commit it")
 else:
-    OUT.write_text(out)
+    OUT.write_bytes(out.encode("utf-8"))
 print(f"{len(packages)} libraries, {len(texts)} texts, {len(out.encode())} bytes")

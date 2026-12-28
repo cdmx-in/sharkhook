@@ -348,11 +348,12 @@ where
     }
 }
 
-/// Client settings that check the server's certificate against Mozilla's list.
+/// Client settings that check the server's certificate against Mozilla's list and this computer's.
 pub fn verified_tls() -> ClientConfig {
-    ClientConfig::builder()
-        .with_root_certificates(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.into() })
-        .with_no_client_auth()
+    let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.into() };
+    // A company gateway or an antivirus program may sign HTTPS again, with a certificate only this computer knows.
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
 }
 
 impl Proxy {
@@ -579,7 +580,11 @@ impl Proxy {
     ) -> Option<io::Result<Connected>> {
         let server = async {
             let mut server = BufReader::new(self.connect(t, Vec::new()).await?.0);
-            server.fill_buf().await?;
+            // Browsers open spare connections and servers drop them: that server was reached all the same.
+            match server.fill_buf().await {
+                Err(e) if !routine(&e) => return Err(e),
+                _ => {}
+            }
             Ok((Box::new(server) as Io, None))
         };
         tokio::select! {
@@ -610,7 +615,9 @@ impl Proxy {
         let alpn: Vec<Vec<u8>> = hello.alpn().map(|a| a.map(<[u8]>::to_vec).collect()).unwrap_or_default();
         // Listed, or an app that refuses the certificate would leave no trace.
         let untrusted = |mut flow: Flow, e: io::Error| {
-            flow.note = format!("TLS with the client failed: {e}. Does it trust SharkHook's certificate?");
+            // Each system words a hang-up its own way, at length.
+            let why = if routine(&e) { "the app closed the connection".into() } else { e.to_string() };
+            flow.note = format!("TLS with the client failed: {why}. Does it trust SharkHook's certificate?");
             self.store.add(flow);
             Ok(())
         };

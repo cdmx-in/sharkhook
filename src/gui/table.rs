@@ -172,8 +172,8 @@ impl Table {
         }));
         let rows = &mut self.rows;
         match q.sort.0 {
-            // The store keeps them in this order.
-            Column::Id => {}
+            // The store keeps them as their answers came, which is not always the order of their numbers.
+            Column::Id => rows.sort_by_key(|&i| flows[i].id),
             Column::Time => rows.sort_by_key(|&i| flows[i].ms),
             Column::Status => rows.sort_by_key(|&i| flows[i].status),
             Column::Method => rows.sort_by(|&a, &b| flows[a].method.cmp(&flows[b].method)),
@@ -450,7 +450,8 @@ impl Table {
 
         let mut picked = response.clicked().then_some(Picked::Open(flow.id));
         response.context_menu(|ui| {
-            ui.set_min_width(190.0);
+            ui.set_width(200.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
             if item(ui, false, icon::COPY, "Copy address").clicked() {
                 picked = Some(Picked::Copy(flow.url()));
                 ui.close();
@@ -564,6 +565,12 @@ mod tests {
         table.build(&flows);
         assert_eq!(flows[table.rows[0]].host, "host96.example.com");
         println!("5 rounds over 50,000 flows: {:?}", started.elapsed());
+
+        // A slow answer is stored after quicker ones.
+        let late: Vec<Flow> = [2, 3, 1].map(|id| Flow { id, ..Flow::default() }).into();
+        let mut table = Table::default();
+        table.build(&late);
+        assert_eq!(table.rows.iter().map(|&i| late[i].id).collect::<Vec<_>>(), [1, 2, 3]);
     }
 
     #[test]
