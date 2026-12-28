@@ -474,6 +474,14 @@ async fn an_early_answer_to_a_large_upload_reaches_the_client() {
             // Closes with most of the upload unread, which resets the connection.
             read_exact(&mut tcp, 10).await;
             tcp.write_all(refusal).await.unwrap();
+            // Windows throws away what it has received when a reset arrives, so there this server reads the
+            // rest before it closes, as web servers do.
+            if cfg!(windows) {
+                tokio::spawn(async move {
+                    let _ = tcp.shutdown().await;
+                    let _ = tokio::io::copy(&mut tcp, &mut tokio::io::sink()).await;
+                });
+            }
         }
     });
     for _ in 0..20 {
