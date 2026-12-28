@@ -277,3 +277,181 @@ async fn tcp_tls_and_udp_forwarders_record_both_directions() {
     let (_, datagrams) = cli(&w, &["show", &id("udp://")]);
     assert!(datagrams.contains("-> datagram 1 (3 bytes)") && datagrams.contains("<- datagram 4"), "{datagrams}");
 }
+
+/// Greets and sends one request; returns the connection and the reply (10 bytes, for an IPv4 address).
+async fn socks(addr: &str, command: u8, target: &[u8], port: u16) -> (TcpStream, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    exchange(&mut s, &[5, 2, 2, 0], &[5, 0]).await;
+    s.write_all(&[&[5, command, 0], target, &port.to_be_bytes()].concat()).await.unwrap();
+    let reply = read_exact(&mut s, 10).await;
+    (s, reply)
+}
+
+const CONNECTED: &[u8] = &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+const LOCAL: &[u8] = &[1, 127, 0, 0, 1];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_connect_reads_http_tls_and_raw_bytes() {
+    let w = start("socks", &[], 1);
+    let request = b"GET /socks HTTP/1.1\r\nHost: h\r\n\r\n";
+    let (http, mut http_rx) = server(vec![(request.to_vec(), OK.to_vec())], false).await;
+    let (tls, mut tls_rx) = server(vec![(request.to_vec(), OK.to_vec())], true).await;
+    let (raw, mut raw_rx) = server(vec![(b"\x00\x01ping".to_vec(), b"\x00\x02pong".to_vec())], false).await;
+
+    let (mut s, reply) = socks(&w.addrs[0], 1, b"\x03\x09127.0.0.1", http).await;
+    assert_eq!(reply, CONNECTED);
+    exchange(&mut s, request, OK).await;
+    assert_eq!(seen(&mut http_rx).await, request);
+
+    // The client connects by address and names the server only in its TLS handshake.
+    let (s, reply) = socks(&w.addrs[0], 1, LOCAL, tls).await;
+    assert_eq!(reply, CONNECTED);
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_file(w.dir.join("home/ca.pem")).unwrap()).unwrap();
+    let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let name = ServerName::try_from("named.invalid").unwrap();
+    let mut s = TlsConnector::from(Arc::new(config)).connect(name, s).await.unwrap();
+    exchange(&mut s, request, OK).await;
+    assert_eq!(seen(&mut tls_rx).await, request);
+
+    let (mut s, reply) = socks(&w.addrs[0], 1, LOCAL, raw).await;
+    assert_eq!(reply, CONNECTED);
+    exchange(&mut s, b"\x00\x01ping", b"\x00\x02pong").await;
+    assert_eq!(seen(&mut raw_rx).await, b"\x00\x01ping");
+
+    // These start with a capital letter too, but are not HTTP/1. A method nobody has heard of is.
+    let hello = b"SSH-2.0-client\r\n";
+    let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    for bytes in [&hello[..], preface] {
+        let (port, mut rx) = server(vec![(bytes.to_vec(), b"ok".to_vec())], false).await;
+        let (mut s, _) = socks(&w.addrs[0], 1, LOCAL, port).await;
+        exchange(&mut s, bytes, b"ok").await;
+        assert_eq!(seen(&mut rx).await, bytes);
+        assert!(cli(&w, &["list", &format!("tcp://127.0.0.1:{port}")]).1.lines().count() == 1);
+    }
+    let odd = b"BREW /pot HTTP/1.1\r\nHost: h\r\n\r\n";
+    let (port, _rx) = server(vec![(odd.to_vec(), OK.to_vec())], false).await;
+    let (mut s, _) = socks(&w.addrs[0], 1, LOCAL, port).await;
+    exchange(&mut s, odd, OK).await;
+    assert!(cli(&w, &["list", "BREW"]).1.contains("/pot"));
+
+    let (_, list) = cli(&w, &["list"]);
+    for url in [
+        format!("http://127.0.0.1:{http}/socks"),
+        format!("https://named.invalid:{tls}/"),
+        format!("tcp://127.0.0.1:{raw}"),
+    ] {
+        assert!(list.contains(&url), "{url} is not in\n{list}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_connects_over_ipv6() {
+    let Ok(listener) = TcpListener::bind("[::1]:0").await else { return };
+    let port = listener.local_addr().unwrap().port();
+    let w = start("socks6", &[], 1);
+    let target = [&[4][..], &std::net::Ipv6Addr::LOCALHOST.octets()].concat();
+    let (mut s, reply) = socks(&w.addrs[0], 1, &target, port).await;
+    assert_eq!(reply, CONNECTED);
+    s.write_all(b"\x00six").await.unwrap();
+    let (mut accepted, _) = timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+    assert_eq!(read_exact(&mut accepted, 4).await, b"\x00six");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_speaks_first_is_heard() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                s.write_all(b"220 ready\r\n").await.unwrap();
+                let got = read_exact(&mut s, 6).await;
+                s.write_all(&got).await.unwrap();
+            });
+        }
+    });
+    let w = start("banner", &[], 1);
+    let (mut s, _) = socks(&w.addrs[0], 1, LOCAL, port).await;
+    assert_eq!(read_exact(&mut s, 11).await, b"220 ready\r\n");
+    exchange(&mut s, b"HELO\r\n", b"HELO\r\n").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_http_client_is_still_read_as_http() {
+    let request = b"GET /late HTTP/1.1\r\nHost: h\r\n\r\n";
+    let (port, _rx) = server(vec![(request.to_vec(), OK.to_vec())], false).await;
+    let w = start("quiet", &[], 1);
+    let (mut s, _) = socks(&w.addrs[0], 1, LOCAL, port).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    exchange(&mut s, request, OK).await;
+    let (_, list) = cli(&w, &["list"]);
+    assert!(list.contains("/late"), "{list}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_refuses_what_it_cannot_do() {
+    let w = start("socks-refused", &[], 1);
+    let mut s = TcpStream::connect(&w.addrs[0]).await.unwrap();
+    exchange(&mut s, &[5, 1, 2], &[5, 0xff]).await;
+    assert_eq!(socks(&w.addrs[0], 2, LOCAL, 1).await.1[..2], [5, 7]);
+    assert_eq!(socks(&w.addrs[0], 1, &[9], 1).await.1[..2], [5, 8]);
+    assert_eq!(socks(&w.addrs[0], 1, b"\x03\x03a\nb", 1).await.1[..2], [5, 8]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_udp_serves_only_its_client_and_ends_with_the_connection() {
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0; 2048];
+        while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+            echo.send_to(&buf[..n], from).await.unwrap();
+        }
+    });
+    let w = start("socks-udp", &[], 1);
+    let (control, reply) = socks(&w.addrs[0], 3, &[1, 0, 0, 0, 0], 0).await;
+    assert_eq!(reply[..8], [5, 0, 0, 1, 127, 0, 0, 1]);
+    let relay = ("127.0.0.1", u16::from_be_bytes([reply[8], reply[9]]));
+    let packet = |fragment: u8, data: &[u8]| [&[0, 0, fragment], LOCAL, &echo_port.to_be_bytes(), data].concat();
+    let answer = async |s: &UdpSocket, wait: u64| {
+        let mut buf = [0; 64];
+        let n = timeout(Duration::from_millis(wait), s.recv(&mut buf)).await.ok()?.ok()?;
+        Some(buf[..n].to_vec())
+    };
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(relay).await.unwrap();
+    client.send(&packet(0, b"one")).await.unwrap();
+    assert_eq!(answer(&client, 5000).await, Some(packet(0, b"one")));
+
+    // A fragment, a cut-off header and another sender get nothing; the client still works.
+    client.send(&packet(1, b"part")).await.unwrap();
+    client.send(&[0, 0, 0, 3, 200, b'x']).await.unwrap();
+    let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    stranger.connect(relay).await.unwrap();
+    stranger.send(&packet(0, b"mine")).await.unwrap();
+    assert_eq!(answer(&stranger, 500).await, None);
+    client.send(&packet(0, b"two")).await.unwrap();
+    assert_eq!(answer(&client, 5000).await, Some(packet(0, b"two")));
+
+    let (_, list) = cli(&w, &["list"]);
+    assert!(list.contains(&format!("udp://127.0.0.1:{echo_port}")) && list.lines().count() == 1, "{list}");
+
+    // A client that names its port keeps everyone else out from the start.
+    let port = client.local_addr().unwrap().port();
+    let (_named, reply) = socks(&w.addrs[0], 3, &[1, 0, 0, 0, 0], port).await;
+    let named = ("127.0.0.1", u16::from_be_bytes([reply[8], reply[9]]));
+    stranger.connect(named).await.unwrap();
+    stranger.send(&packet(0, b"mine")).await.unwrap();
+    assert_eq!(answer(&stranger, 500).await, None);
+    client.connect(named).await.unwrap();
+    client.send(&packet(0, b"three")).await.unwrap();
+    assert_eq!(answer(&client, 5000).await, Some(packet(0, b"three")));
+    client.connect(relay).await.unwrap();
+
+    drop(control);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = client.send(&packet(0, b"late")).await;
+    assert_eq!(answer(&client, 500).await, None);
+}
