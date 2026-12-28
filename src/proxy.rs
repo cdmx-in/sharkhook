@@ -31,6 +31,7 @@ use tokio_rustls::{
 use crate::{
     ca::Ca,
     dns::Names,
+    intercept::{EDITED, Framing, Gate, Queue, RULES, Rules, Switch, pipe, rules_here},
     store::{Flow, Rec, Store, warn},
     transparent::{self, canonical},
     wire::{Body, Head, bad, framing, read_head, relay},
@@ -115,6 +116,8 @@ pub struct Listening {
     pub addr: SocketAddr,
     pub what: String,
     pub udp: bool,
+    /// Which messages to hold on its TCP, TLS and UDP flows.
+    pub rules: Switch,
     task: AbortHandle,
 }
 
@@ -122,6 +125,8 @@ pub struct Proxy {
     pub store: Store,
     pub ca: Ca,
     pub intercept: Mutex<Intercept>,
+    /// Messages held on TCP, TLS and UDP flows.
+    pub messages: Queue,
     pub listening: Mutex<Vec<Listening>>,
     pub names: Names,
     /// Our newest connections, from and to: a firewall rule may send them back to us.
@@ -328,32 +333,6 @@ where
     }
 }
 
-/// Copies both ways until both sides are done.
-async fn pipe(client: Io, server: Io, up: &Rec, down: &Rec) -> io::Result<()> {
-    let (mut cr, mut cw) = split(client);
-    let (mut sr, mut sw) = split(server);
-    let there = async {
-        relay(&mut cr, &mut sw, Body::Close, Some(up)).await?;
-        sw.shutdown().await
-    };
-    let back = async {
-        relay(&mut sr, &mut cw, Body::Close, Some(down)).await?;
-        cw.shutdown().await
-    };
-    tokio::pin!(there, back);
-    tokio::select! {
-        sent = &mut there => match sent {
-            Ok(()) => back.await,
-            // The server may stop reading and still have something to say.
-            Err(e) => timeout(LINGER, back).await.unwrap_or(Ok(())).and(Err(e)),
-        },
-        got = &mut back => {
-            got?;
-            there.await
-        }
-    }
-}
-
 /// Client settings that check the server's certificate against Mozilla's list.
 pub fn verified_tls() -> ClientConfig {
     ClientConfig::builder()
@@ -372,6 +351,7 @@ impl Proxy {
             store,
             ca,
             intercept: Mutex::default(),
+            messages: Queue::default(),
             listening: Mutex::default(),
             names: Names::default(),
             dialed: Mutex::default(),
@@ -395,13 +375,16 @@ impl Proxy {
         };
         let addr = addr.to_socket_addrs()?.next().ok_or_else(|| bad("cannot resolve listen address"))?;
         let me = self.clone();
+        let rules = Switch::default();
         let (local, task) = if udp {
             let socket = std::net::UdpSocket::bind(addr)?;
             socket.set_nonblocking(true)?;
             let socket = UdpSocket::from_std(socket)?;
             let local = socket.local_addr()?;
             let task = match mode {
-                Mode::Udp(target) => tokio::spawn(me.udp(Arc::new(socket), Route::Fixed(target))),
+                Mode::Udp(target) => {
+                    tokio::spawn(RULES.scope(rules.clone(), me.udp(Arc::new(socket), Route::Fixed(target))))
+                }
                 _ => tokio::spawn(me.dns_udp(socket)),
             };
             (local, task)
@@ -409,10 +392,10 @@ impl Proxy {
             let listener = std::net::TcpListener::bind(addr)?;
             listener.set_nonblocking(true)?;
             let listener = TcpListener::from_std(listener)?;
-            (listener.local_addr()?, tokio::spawn(me.accept(listener, Arc::new(mode))))
+            (listener.local_addr()?, tokio::spawn(me.accept(listener, Arc::new(mode), rules.clone())))
         };
         let task = task.abort_handle();
-        self.listening.lock().unwrap().push(Listening { addr: local, what, udp, task });
+        self.listening.lock().unwrap().push(Listening { addr: local, what, udp, rules, task });
         Ok(local)
     }
 
@@ -426,13 +409,15 @@ impl Proxy {
         self.listening.lock().unwrap().retain(|l| {
             let this = l.addr == addr && l.udp == udp;
             if this {
+                // Nobody could switch it off later.
+                l.rules.send_replace(Rules::default());
                 l.task.abort();
             }
             !this
         });
     }
 
-    async fn accept(self: Arc<Self>, listener: TcpListener, mode: Arc<Mode>) {
+    async fn accept(self: Arc<Self>, listener: TcpListener, mode: Arc<Mode>, rules: Switch) {
         loop {
             match listener.accept().await {
                 Ok((tcp, from)) => {
@@ -440,7 +425,7 @@ impl Proxy {
                     // A forwarder's target was chosen by the user; a proxy's by the client.
                     let remote =
                         matches!(*mode, Mode::Http | Mode::Transparent(_)) && !from.ip().to_canonical().is_loopback();
-                    tokio::spawn(REMOTE.scope(remote, async move {
+                    let connection = async move {
                         let done = match &*mode {
                             Mode::Http => me.client(tcp).await,
                             Mode::Tcp(t) => me.raw(Box::new(tcp), t.clone(), "tcp", Vec::new()).await,
@@ -454,7 +439,8 @@ impl Proxy {
                         {
                             warn(e);
                         }
-                    }));
+                    };
+                    tokio::spawn(REMOTE.scope(remote, RULES.scope(rules.clone(), connection)));
                 }
                 Err(e) => {
                     warn(format!("accept failed: {e}"));
@@ -520,6 +506,11 @@ impl Proxy {
         Ok((flow, up, down))
     }
 
+    fn gates(&self, flow: &Flow, up: Rec, down: Rec) -> (Gate<'_>, Gate<'_>) {
+        let gate = |rec| Gate::new(&self.store, &self.messages, flow, rec);
+        (gate(up), gate(down))
+    }
+
     /// Passes bytes through to the target and records them, whatever the protocol.
     pub async fn raw(&self, client: Io, t: Target, kind: &str, alpn: Vec<Vec<u8>>) -> io::Result<()> {
         let server = self.connect(&t, alpn).await;
@@ -531,8 +522,9 @@ impl Proxy {
         match server {
             Ok((server, chosen)) => {
                 flow.note = chosen.map(|p| String::from_utf8_lossy(&p).into_owned()).unwrap_or_default();
+                let (up, down) = self.gates(&flow, up, down);
                 self.store.add(flow);
-                pipe(client, server, &up, &down).await
+                pipe(client, server, up, down).await
             }
             Err(e) => {
                 flow.note = format!("unreachable: {e}");
@@ -636,8 +628,9 @@ impl Proxy {
             Ok(s) => s,
             Err(e) => return untrusted(flow, e),
         };
+        let (up, down) = self.gates(&flow, up, down);
         self.store.add(flow);
-        pipe(Box::new(stream), server, &up, &down).await
+        pipe(stream, server, up, down).await
     }
 
     /// A new connection on the HTTP proxy port.
@@ -822,7 +815,7 @@ impl Proxy {
                     if edited != request {
                         // It may now be something the client does not expect the answer to.
                         client_keeps = false;
-                        flow.note = "edited".into();
+                        flow.note = EDITED.into();
                     }
                     let head = Head(edited);
                     (flow.method, flow.path) = (head.method(), head.target());
@@ -1002,11 +995,12 @@ impl Proxy {
                 let (tx, rx) = mpsc::channel(1024);
                 sessions.insert(key.clone(), tx);
                 let (me, listener, target) = (self.clone(), listener.clone(), key.1.clone());
-                tokio::spawn(async move {
+                let session = async move {
                     if let Err(e) = me.udp_session(listener, from, target, rx, socks).await {
                         warn(format!("udp: {e}"));
                     }
-                });
+                };
+                tokio::spawn(RULES.scope(rules_here(), session));
             }
             if let Some(tx) = sessions.get(&key)
                 && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(data.to_vec())
@@ -1041,23 +1035,41 @@ impl Proxy {
         }
         .await;
         flow.note = opened.as_ref().err().map(|e| format!("unreachable: {e}")).unwrap_or_default();
+        let (mut up, mut down) = self.gates(&flow, up, down);
         self.store.add(flow);
         let (server, socket) = opened?;
         let head = if socks { socks_head([0, 0], server) } else { Vec::new() };
         let mut buf = vec![0; 65536];
         loop {
-            tokio::select! {
-                packet = packets.recv() => {
-                    let Some(packet) = packet else { return Ok(()) };
-                    up.write(&packet)?;
-                    socket.send(&packet).await?;
-                }
-                got = socket.recv(&mut buf) => {
+            let (up_waits, down_waits) = (up.is_waiting(), down.is_waiting());
+            let mut closed = false;
+            let (to_server, to_client) = tokio::select! {
+                answer = up.wait() => (answer, None),
+                answer = down.wait() => (None, answer),
+                packet = packets.recv(), if !up_waits => match packet {
+                    Some(packet) => (up.offer(packet, 0, Framing::Reads), None),
+                    // A stopped listener lets go of what it holds. A SOCKS client that left gets nothing.
+                    None => {
+                        closed = true;
+                        (None, if down_waits && !down.holds() { down.wait().await } else { None })
+                    }
+                },
+                got = socket.recv(&mut buf), if !down_waits => {
                     let n = got?;
-                    down.write(&buf[..n])?;
-                    listener.send_to(&[&head, &buf[..n]].concat(), client).await?;
+                    (None, down.offer(buf[..n].to_vec(), 0, Framing::Reads))
                 }
-                () = tokio::time::sleep(Duration::from_secs(60)) => return Ok(()),
+                () = tokio::time::sleep(Duration::from_secs(60)), if !up_waits && !down_waits => return Ok(()),
+            };
+            if let Some(packet) = to_server {
+                up.record(&packet)?;
+                socket.send(&packet).await?;
+            }
+            if let Some(packet) = to_client {
+                down.record(&packet)?;
+                listener.send_to(&[&head, &packet[..]].concat(), client).await?;
+            }
+            if closed {
+                return Ok(());
             }
         }
     }

@@ -16,6 +16,8 @@ with a window and a command line.
   and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, ADB (Android
   Debug Bridge) with its shell and file streams, JSON, form data, gzip, deflate, Brotli and Zstandard.
 - **Hold** a request, edit it, then forward or drop it. **Resend** a captured request with changes.
+- **Hold and edit binary messages** on TCP, TLS and UDP flows, in either direction, as hex or as Protocol Buffers
+  fields.
 - **Export to `.pcap`** to use Wireshark's decoders on the decrypted traffic.
 
 ## Start
@@ -155,6 +157,35 @@ gateway, listen on `0.0.0.0:8443` and use `-A PREROUTING -i INTERFACE` without t
 Browsers and many apps try HTTP/3 (UDP) first, which goes past all of this. Block UDP port 443 for the app and it
 falls back to TCP.
 
+### Hold and edit binary messages
+
+Every listener at the bottom of the window has two switches, **hold client -> server** and **hold server -> client**.
+While one is on, messages in that direction wait in the window. The other direction goes on.
+
+- A UDP datagram is one message. For TCP and TLS, choose how the app separates messages: a 2- or 4-byte length, a varint
+  length, gRPC's 5-byte header, or no framing (each read is a message). Lengths must count only what follows them.
+- Edit the message as hex. If it is Protocol Buffers, you can also edit it as fields. There is no schema, so each
+  line has a field number and what is on the wire:
+
+  ```
+  1: varint 150
+  2: string "hi"
+  3: message {
+    1: float 1.5
+    2: bytes 00ff
+  }
+  ```
+
+  You can add, remove and change lines. The types are `varint`, `fixed32`, `fixed64`, `float`, `double`, `string`,
+  `bytes` and `message`.
+- Lengths, inside and around the message, are written again after an edit. A message you did not change is sent byte
+  for byte.
+- The flow keeps what was sent, not what arrived, and its line says `edited` or `messages dropped`. A flow marked
+  `not all held` had data that was passed on without waiting (see Limits).
+
+Switching off, or stopping the listener, forwards what waits, unchanged. When a connection breaks, its held messages
+go away.
+
 ## Command line
 
 ```
@@ -180,8 +211,13 @@ user folder.
 ## Limits
 
 - The HTTP proxy speaks HTTP/1.1. HTTP/2 clients that cannot fall back (gRPC) are passed through as a stream:
-  their headers and messages are decoded, but cannot be held or resent.
-- Held requests are HTTP only. Uploads sent in chunks are forwarded without being held.
+  their headers and messages are decoded, but requests cannot be held or resent one by one.
+- HTTP uploads sent in chunks are forwarded without being held. Messages inside a WebSocket cannot be held.
+- On TCP, TLS and UDP flows, one message per direction and flow waits at a time; later ones queue behind it. Passed on
+  without waiting: messages over 4 MiB, anything while 100 messages or 64 MiB wait, and the start of a message whose
+  rest does not come within 5 seconds (often a sign of the wrong framing).
+- Fields are offered only when they turn back into the same bytes, so not for groups or numbers written longer than
+  needed. Hex always works.
 - The transparent listener reads names from TLS and HTTP/1 only. It takes TCP; for UDP, add a forwarder per target.
   Apps that check for one particular certificate refuse SharkHook's.
 - SOCKS5 has no passwords, no `BIND` and no fragmented datagrams, and it answers "connected" before it has reached

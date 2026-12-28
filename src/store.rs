@@ -1,6 +1,7 @@
 //! Flows on disk: `<id>.cap` holds the bytes seen, in order; `index.tsv` has one line per flow.
 
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -74,7 +75,7 @@ struct Capture {
 #[derive(Clone)]
 pub struct Rec {
     capture: Arc<Mutex<Capture>>,
-    from_client: bool,
+    pub from_client: bool,
 }
 
 impl Rec {
@@ -157,7 +158,12 @@ impl Store {
         if index.last().is_some_and(|&b| b != b'\n') {
             fs::OpenOptions::new().append(true).open(&path)?.write_all(b"\n")?;
         }
-        let flows = String::from_utf8_lossy(&index).lines().filter_map(parse_line).collect();
+        let mut flows: Vec<Flow> = Vec::new();
+        let mut places = HashMap::new();
+        for flow in String::from_utf8_lossy(&index).lines().filter_map(parse_line) {
+            let place = *places.entry(flow.id).or_insert(flows.len());
+            if place < flows.len() { flows[place] = flow } else { flows.push(flow) }
+        }
         Ok(Store {
             dir: dir.to_path_buf(),
             next: AtomicU64::new(last + 1),
@@ -195,11 +201,33 @@ impl Store {
         for field in [&mut flow.host, &mut flow.method, &mut flow.path, &mut flow.note] {
             *field = clean(field);
         }
+        let mut flows = self.flows.lock().unwrap();
+        self.save(&flow);
+        let line = flow.summary();
+        flows.push(flow);
+        // A paused terminal blocks here; the window still needs the list.
+        drop(flows);
+        // Not println!: it panics when the output pipe is closed.
+        let _ = writeln!(io::stdout(), "{line}");
+    }
+
+    /// Adds a word to a flow's note, once.
+    pub fn mark(&self, id: u64, word: &str) {
+        let mut flows = self.flows.lock().unwrap();
+        if let Some(flow) = flows.iter_mut().rfind(|f| f.id == id)
+            && !flow.note.split(", ").any(|w| w == word)
+        {
+            flow.note = if flow.note.is_empty() { word.into() } else { format!("{}, {word}", flow.note) };
+            self.save(flow);
+        }
+    }
+
+    /// Appends to the index. A later line for the same flow replaces an earlier one.
+    fn save(&self, flow: &Flow) {
         let line = format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             flow.id, flow.kind, flow.host, flow.port, flow.method, flow.path, flow.status, flow.note
         );
-        let mut flows = self.flows.lock().unwrap();
         let saved = private_file()
             .create(true)
             .append(true)
@@ -208,12 +236,6 @@ impl Store {
         if let Err(e) = saved {
             warn(format!("could not save flow {}: {e}", flow.id));
         }
-        let line = flow.summary();
-        flows.push(flow);
-        // A paused terminal blocks here; the window still needs the list.
-        drop(flows);
-        // Not println!: it panics when the output pipe is closed.
-        let _ = writeln!(io::stdout(), "{line}");
     }
 
     pub fn flows(&self) -> MutexGuard<'_, Vec<Flow>> {
