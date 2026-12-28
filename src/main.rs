@@ -6,21 +6,25 @@
 
 mod ca;
 mod decode;
+mod dns;
 mod gui;
 mod pcap;
 mod proxy;
 mod store;
+mod transparent;
 mod wire;
 
 use std::{
     error::Error,
     io::{self, Write},
+    net::IpAddr,
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
 };
 
-use proxy::{Mode, Proxy, forward_spec};
+use dns::{Names, plain};
+use proxy::{Mode, Proxy, forward_spec, listen_addr};
 use store::Store;
 
 const HELP: &str = "sharkhook - see, decode and resend the traffic of the apps you test
@@ -38,6 +42,16 @@ Listeners (window and run):
   --tcp PORT=HOST:PORT         forward TCP and record it
   --tls PORT=HOST:PORT         same, decrypting TLS in between
   --udp PORT=HOST:PORT         forward UDP and record it
+  --transparent PORT[=HOST:PORT]
+                               for apps that ignore proxy settings: finds the server from the TLS or
+                               Host name, or an iptables REDIRECT. HOST gets everything else
+  --dns ADDR:PORT              answer DNS: names given with --dns-name get SharkHook's address,
+                               the rest goes to --resolver
+
+Names (when a hosts file or DNS points a name at SharkHook):
+  --resolve NAME=IP            the real address of NAME
+  --resolver IP[:PORT]         DNS server to ask for real addresses
+  --dns-name NAME              a name --dns answers; *.NAME for everything below it
 
 Other options:
   --project DIR                where flows are kept
@@ -56,6 +70,7 @@ struct Options {
     insecure: bool,
     raw: Option<String>,
     file: Option<PathBuf>,
+    names: Names,
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Error>> {
@@ -73,6 +88,26 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
                 };
                 o.forwards.push((listen, mode));
             }
+            "--transparent" => {
+                let (listen, target) = transparent::spec(&value()?)?;
+                o.forwards.push((listen, Mode::Transparent(target)));
+            }
+            "--dns" => {
+                let listen = listen_addr(&value()?);
+                o.forwards.push((listen.clone(), Mode::Dns { udp: true }));
+                o.forwards.push((listen, Mode::Dns { udp: false }));
+            }
+            "--dns-name" => o.names.ours.push(plain(&value()?)),
+            "--resolve" => {
+                let v = value()?;
+                let (name, ip) = v.split_once('=').ok_or("--resolve takes NAME=IP")?;
+                o.names.fixed.insert(plain(name), ip.parse().map_err(|_| format!("{ip} is not an IP address"))?);
+            }
+            "--resolver" => {
+                let v = value()?;
+                let addr = v.parse().or_else(|_| v.parse().map(|ip: IpAddr| (ip, 53).into()));
+                o.names.upstream = Some(addr.map_err(|_| format!("--resolver takes IP or IP:PORT, not {v}"))?);
+            }
             "--project" => o.project = Some(value()?.into()),
             "--insecure" => o.insecure = true,
             "--raw" => o.raw = Some(value()?),
@@ -81,6 +116,9 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
             _ if a.starts_with('-') => return Err(format!("unknown option {a}; see sharkhook --help").into()),
             _ => o.words.push(a),
         }
+    }
+    if o.names.upstream.is_none() && o.forwards.iter().any(|(_, m)| matches!(m, Mode::Dns { .. })) {
+        return Err("--dns needs --resolver IP, the DNS server that answers everything else".into());
     }
     Ok(o)
 }
@@ -93,11 +131,13 @@ fn home() -> Result<PathBuf, Box<dyn Error>> {
     Ok(std::env::home_dir().ok_or("no home directory; set SHARKHOOK_HOME")?.join(".sharkhook"))
 }
 
-fn open_proxy(o: &Options) -> Result<Arc<Proxy>, Box<dyn Error>> {
+fn open_proxy(o: &mut Options) -> Result<Arc<Proxy>, Box<dyn Error>> {
     let home = home()?;
     let ca = ca::Ca::load_or_create(&home)?;
     let store = Store::open(&o.project.clone().unwrap_or_else(|| home.join("project")))?;
-    Ok(Arc::new(Proxy::new(store, ca, o.insecure)))
+    let mut proxy = Proxy::new(store, ca, o.insecure);
+    proxy.names = std::mem::take(&mut o.names);
+    Ok(Arc::new(proxy))
 }
 
 /// Starts every listener asked for. Must run inside the tokio runtime.
@@ -110,7 +150,7 @@ fn start(proxy: &Arc<Proxy>, listen: Option<&str>, forwards: Vec<(String, Mode)>
     Ok(())
 }
 
-fn command(o: Options) -> Result<(), Box<dyn Error>> {
+fn command(mut o: Options) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let mut out = io::stdout();
     let word = o.words.first().map(String::as_str).unwrap_or_default().to_string();
@@ -118,14 +158,14 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
         "help" => writeln!(out, "{HELP}")?,
         "ca" => writeln!(out, "{}", ca::Ca::load_or_create(&home()?)?.path.display())?,
         "" => {
-            let proxy = open_proxy(&o)?;
+            let proxy = open_proxy(&mut o)?;
             let _inside = runtime.enter();
             // A port in use is shown in the window instead of closing it.
             let problem = start(&proxy, o.listen.as_deref(), o.forwards).err().map(|e| e.to_string());
             gui::run(proxy, runtime.handle().clone(), problem)?;
         }
         "run" => {
-            let proxy = open_proxy(&o)?;
+            let proxy = open_proxy(&mut o)?;
             runtime.block_on(async {
                 start(&proxy, o.listen.as_deref(), o.forwards)?;
                 for l in proxy.listening.lock().unwrap().iter() {
@@ -133,6 +173,10 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
                     if !l.addr.ip().is_loopback() {
                         writeln!(out, "warning: other machines can reach {} and use it", l.addr)?;
                     }
+                }
+                #[cfg(target_os = "linux")]
+                for l in proxy.listening.lock().unwrap().iter().filter(|l| l.what.starts_with("transparent")) {
+                    write!(out, "{}", transparent::redirect_help(l.addr))?;
                 }
                 writeln!(out, "certificate: {}", proxy.ca.path.display())?;
                 writeln!(out, "project: {}", proxy.store.dir.display())?;
@@ -145,7 +189,7 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
             if !dir.join("index.tsv").exists() {
                 return Err(format!("nothing captured in {}", dir.display()).into());
             }
-            let proxy = open_proxy(&o)?;
+            let proxy = open_proxy(&mut o)?;
             let store = &proxy.store;
             let id = |w: &String| w.parse::<u64>().map_err(|_| format!("{w} is not a flow number"));
             if word == "list" {

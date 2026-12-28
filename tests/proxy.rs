@@ -523,3 +523,168 @@ async fn odd_chunks_pass_through_unchanged_and_ssh_is_not_read_as_http() {
     let (_, list) = cli(&w, &["list"]);
     assert!(list.contains(&format!("tcp://127.0.0.1:{port}")), "{list}");
 }
+
+/// A TLS connection that trusts SharkHook's certificate and asks for `name`.
+async fn tls_to(w: &SharkHook, addr: &str, name: &str) -> impl AsyncRead + AsyncWrite + Unpin + use<> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_file(w.dir.join("home/ca.pem")).unwrap()).unwrap();
+    let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    TlsConnector::from(Arc::new(config)).connect(ServerName::try_from(name.to_string()).unwrap(), tcp).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transparent_listener_finds_the_server_by_name() {
+    let request = b"GET /tls HTTP/1.1\r\nHost: other\r\n\r\n";
+    let (tls, mut tls_rx) = server(vec![(request.to_vec(), OK.to_vec())], true).await;
+    let ping = (b"\x00\x01ping".to_vec(), b"\x00\x02pong".to_vec());
+    let (raw, mut raw_rx) = server(vec![ping], false).await;
+    let banner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let banner_port = banner.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = banner.accept().await {
+            s.write_all(b"220 ready\r\n").await.unwrap();
+            read_exact(&mut s, 1).await;
+        }
+    });
+    let args = [
+        ["--transparent", &format!("127.0.0.1:0=*:{tls}")],
+        ["--transparent", &format!("127.0.0.1:0=127.0.0.1:{raw}")],
+        ["--transparent", &format!("127.0.0.1:0=127.0.0.1:{banner_port}")],
+        ["--resolve", "Named.invalid=127.0.0.1"],
+    ];
+    let w = start("transparent", args.as_flattened(), 4);
+
+    let mut s = tls_to(&w, &w.addrs[1], "named.invalid").await;
+    exchange(&mut s, request, OK).await;
+    assert_eq!(seen(&mut tls_rx).await, request);
+
+    // The Host header names the port too, and is forwarded as it came. It wins over the fixed target.
+    let head = |port: u16| format!("GET /plain HTTP/1.1\r\nHost: named.invalid:{port}\r\n\r\n").into_bytes();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain = head(listener.local_addr().unwrap().port());
+    for addr in &w.addrs[1..3] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&plain).await.unwrap();
+        let (mut got, _) = timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        assert_eq!(read_exact(&mut got, plain.len()).await, plain);
+        got.write_all(OK).await.unwrap();
+        assert_eq!(read_exact(&mut s, OK.len()).await, OK);
+    }
+
+    // Other bytes go to the fixed target; so does a client that waits for the server.
+    let mut s = TcpStream::connect(&w.addrs[2]).await.unwrap();
+    exchange(&mut s, b"\x00\x01ping", b"\x00\x02pong").await;
+    assert_eq!(seen(&mut raw_rx).await, b"\x00\x01ping");
+    let mut s = TcpStream::connect(&w.addrs[3]).await.unwrap();
+    assert_eq!(read_exact(&mut s, 11).await, b"220 ready\r\n");
+
+    // Without one they are refused, and that can be seen.
+    let mut s = TcpStream::connect(&w.addrs[1]).await.unwrap();
+    s.write_all(b"\x00\x01ping").await.unwrap();
+    assert_eq!(read_exact(&mut s, 1).await, b"");
+    let (_, list) = cli(&w, &["list"]);
+    for part in [&format!("https://named.invalid:{tls}/tls"), &format!("tcp://127.0.0.1:{raw}"), "names no server"] {
+        assert!(list.contains(part), "{part} is not in\n{list}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_points_at_sharkhook_does_not_loop() {
+    let free = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let udp = format!("{free}=loop.invalid:{}", free.port());
+    // The one open to other machines comes last: a warning follows its line.
+    let w = start("loop", &["--resolve", "loop.invalid=127.0.0.1", "--udp", &udp, "--transparent", "0.0.0.0:0"], 3);
+    let port = w.addrs[2].rsplit(':').next().unwrap();
+    let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+    s.write_all(format!("GET / HTTP/1.1\r\nHost: loop.invalid:{port}\r\n\r\n").as_bytes()).await.unwrap();
+    assert_eq!(read_exact(&mut s, 12).await, b"HTTP/1.1 502");
+    UdpSocket::bind("127.0.0.1:0").await.unwrap().send_to(b"ping", free).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_, list) = cli(&w, &["list"]);
+    assert!(list.matches("SharkHook itself").count() == 2 && list.lines().count() == 2, "{list}");
+}
+
+/// A DNS answer to `query` with the given IPv4 address, or a long one without.
+fn dns_reply(query: &[u8], ip: Option<[u8; 4]>) -> Vec<u8> {
+    let mut out = [&query[..2], &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0], &query[12..]].concat();
+    out.extend([0xc0, 12, 0, if ip.is_some() { 1 } else { 16 }, 0, 1, 0, 0, 0, 1]);
+    let data = ip.map_or_else(|| [&[200][..], &[b'x'; 200]].concat(), |ip| ip.to_vec());
+    out.extend((data.len() as u16).to_be_bytes());
+    out.extend(data);
+    out
+}
+
+fn dns_query(name: &str, kind: u8) -> Vec<u8> {
+    let mut out = vec![7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        out.push(label.len() as u8);
+        out.extend(label.as_bytes());
+    }
+    out.extend([0, 0, kind, 0, 1]);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_answers_chosen_names_and_asks_upstream_for_the_rest() {
+    // The upstream resolver: 127.0.0.1 for every A query, long text for the rest.
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap().to_string();
+    let (tx, mut asked) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut buf = [0; 2048];
+        while let Ok((n, from)) = upstream.recv_from(&mut buf).await {
+            tx.send(buf[..n].to_vec()).unwrap();
+            // An answer to another question comes first and must be ignored.
+            upstream.send_to(&dns_reply(&dns_query("forged.test", 1), Some([6, 6, 6, 6])), from).await.unwrap();
+            let ip = (buf[n - 3] == 1).then_some([127, 0, 0, 1]);
+            upstream.send_to(&dns_reply(&buf[..n], ip), from).await.unwrap();
+        }
+    });
+    let request = b"GET /found HTTP/1.1\r\nHost: h\r\n\r\n";
+    let (tls, _rx) = server(vec![(request.to_vec(), OK.to_vec())], true).await;
+    let args = [
+        ["--dns", "127.0.0.1:0"],
+        ["--dns-name", "Game.test"],
+        ["--resolver", &upstream_addr],
+        ["--transparent", &format!("127.0.0.1:0=*:{tls}")],
+    ];
+    let w = start("dns", args.as_flattened(), 4);
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(&w.addrs[1]).await.unwrap();
+    let ask = async |query: &[u8]| {
+        client.send(query).await.unwrap();
+        let mut buf = [0; 2048];
+        let n = timeout(Duration::from_secs(1), client.recv(&mut buf)).await.ok()?.ok()?;
+        Some(buf[..n].to_vec())
+    };
+
+    let ours = ask(&dns_query("gAme.test", 1)).await.unwrap();
+    assert!(ours.ends_with(&[0, 4, 127, 0, 0, 1]) && ours[7] == 1, "{ours:?}");
+    // No IPv6 address and no HTTPS record: the client falls back to what we answered.
+    for kind in [28, 65] {
+        assert_eq!(ask(&dns_query("game.test", kind)).await.unwrap()[2..8], [0x81, 0x80, 0, 1, 0, 0]);
+    }
+    assert!(asked.try_recv().is_err());
+    let other = dns_query("other.test", 16);
+    assert_eq!(ask(&other).await.unwrap(), dns_reply(&other, None));
+    assert_eq!(seen(&mut asked).await, other);
+
+    // Over TCP, with the length in front.
+    let mut s = TcpStream::connect(&w.addrs[2]).await.unwrap();
+    let query = dns_query("game.test", 1);
+    s.write_all(&[&[0, query.len() as u8], &query[..]].concat()).await.unwrap();
+    assert_eq!(read_exact(&mut s, 2 + ours.len()).await.len(), 2 + ours.len());
+
+    // Junk and answers get nothing, and the server lives on.
+    for junk in [&b""[..], b"x", &[0xff; 600], &ours, &query[..20]] {
+        client.send(junk).await.unwrap();
+    }
+    assert_eq!(ask(&query).await.unwrap()[2..8], ours[2..8]);
+
+    // SharkHook finds real addresses through the same resolver.
+    let mut s = tls_to(&w, &w.addrs[3], "game.test").await;
+    exchange(&mut s, request, OK).await;
+    let (_, list) = cli(&w, &["list"]);
+    assert!(list.contains(&format!("https://game.test:{tls}/found")), "{list}");
+}
