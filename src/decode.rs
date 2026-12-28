@@ -15,7 +15,8 @@ use crate::{
 };
 
 const MAX_DECODED: usize = 16 * 1024 * 1024;
-const MAX_NODES: usize = 5000;
+/// Fields in one part. The window lays all of them out for every frame.
+const MAX_NODES: usize = 10_000;
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 pub struct Node {
@@ -53,18 +54,26 @@ pub fn decode(flow: &Flow, chunks: &[Chunk]) -> Vec<Part> {
         return parts;
     }
     if flow.kind == "udp" {
-        return chunks
+        const SHOWN: usize = 500;
+        let mut left = MAX_NODES;
+        let mut parts: Vec<Part> = chunks
             .iter()
-            .take(500)
+            .take(SHOWN)
             .enumerate()
             .map(|(i, c)| {
                 let arrow = if c.from_client { "->" } else { "<-" };
                 let title = format!("{arrow} datagram {} ({} bytes)", i + 1, c.data.len());
                 let dns_port = matches!(flow.port, 53 | 5353 | 5355);
-                let nodes = dns_port.then(|| dns(&c.data)).flatten().unwrap_or_else(|| content(&c.data, ""));
+                let mut nodes = dns_port.then(|| dns(&c.data)).flatten().unwrap_or_else(|| content(&c.data, ""));
+                trim(&mut nodes, &mut left);
                 Part { title, data: c.data.clone(), nodes }
             })
             .collect();
+        if chunks.len() > SHOWN {
+            let title = format!("({} more datagrams are not shown)", chunks.len() - SHOWN);
+            parts.push(Part { title, data: Vec::new(), nodes: Vec::new() });
+        }
+        return parts;
     }
     let (mut parts, mut bodies, mut streams) = (Vec::new(), Vec::new(), BTreeMap::new());
     let mut h2 = flow.note == "h2";
@@ -109,10 +118,23 @@ fn text(data: &[u8]) -> Option<&str> {
     std::str::from_utf8(data).ok().filter(|s| s.chars().all(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n')))
 }
 
+/// Keeps at most `left` fields, counted through the whole tree, and says so where it cuts.
+fn trim(nodes: &mut Vec<Node>, left: &mut usize) {
+    for i in 0..nodes.len() {
+        if *left == 0 {
+            nodes.truncate(i);
+            nodes.push(Node::note("(more is not shown)"));
+            return;
+        }
+        *left -= 1;
+        trim(&mut nodes[i].children, left);
+    }
+}
+
 fn lines(data: &[u8], base: usize) -> Vec<Node> {
     let mut at = base;
     data.split_inclusive(|&b| b == b'\n')
-        .take(MAX_NODES)
+        .take(MAX_NODES + 1)
         .map(|line| {
             let node = Node::new(shown(line), at..at + line.len());
             at += line.len();
@@ -211,14 +233,22 @@ fn decompress(encoding: &str, data: &[u8], limit: usize) -> Option<Vec<u8>> {
     };
     let mut out = Vec::new();
     // A cut-off capture still shows what did decompress.
-    let result = reader.take(limit as u64).read_to_end(&mut out);
+    // A panic on hostile input in one of these libraries must not close the window.
+    let read = std::panic::AssertUnwindSafe(|| reader.take(limit as u64).read_to_end(&mut out));
+    let result = std::panic::catch_unwind(read).ok()?;
     (result.is_ok() || !out.is_empty()).then_some(out)
 }
 
 /// Best guess at what a body or message is, from its type and its bytes.
 fn content(data: &[u8], content_type: &str) -> Vec<Node> {
+    let mut nodes = guess(data, content_type);
+    trim(&mut nodes, &mut { MAX_NODES });
+    nodes
+}
+
+fn guess(data: &[u8], content_type: &str) -> Vec<Node> {
     // Guessing at a schema builds a node per field; larger blobs are not worth the memory.
-    let guess = data.len() <= 1 << 20;
+    let small = data.len() <= 1 << 20;
     let kind = content_type.to_ascii_lowercase();
     if data.is_empty() {
         return Vec::new();
@@ -228,7 +258,7 @@ fn content(data: &[u8], content_type: &str) -> Vec<Node> {
     {
         return nodes;
     }
-    if guess
+    if small
         && (kind.contains("protobuf") || kind.contains("x-proto"))
         && let Some(nodes) = protobuf(data, 0, 0)
     {
@@ -239,14 +269,14 @@ fn content(data: &[u8], content_type: &str) -> Vec<Node> {
     }
     if let Some(s) = text(data) {
         if matches!(s.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
-            return pretty_json(s).lines().take(MAX_NODES).map(Node::note).collect();
+            return pretty_json(s).lines().take(MAX_NODES + 1).map(Node::note).collect();
         }
         return lines(data, 0);
     }
-    if guess && let Some(nodes) = grpc(data, false) {
+    if small && let Some(nodes) = grpc(data, false) {
         return nodes;
     }
-    if guess && let Some(nodes) = protobuf(data, 0, 0) {
+    if small && let Some(nodes) = protobuf(data, 0, 0) {
         return vec![Node::new("Protocol Buffers (no schema)", 0..data.len()).with(nodes)];
     }
     vec![Node::new(format!("{} bytes of binary data", data.len()), 0..data.len())]
@@ -318,7 +348,7 @@ fn percent(s: &[u8]) -> String {
 fn form(data: &[u8]) -> Vec<Node> {
     let mut at = 0;
     data.split(|&b| b == b'&')
-        .take(MAX_NODES)
+        .take(MAX_NODES + 1)
         .map(|pair| {
             let eq = pair.iter().position(|&b| b == b'=').unwrap_or(pair.len());
             let value = pair.get(eq + 1..).unwrap_or_default();
@@ -928,7 +958,13 @@ fn websocket(data: &[u8], mut pos: usize) -> Vec<Node> {
     let mut nodes = Vec::new();
     let mut z = flate2::Decompress::new(false);
     let mut decoded = 0;
-    while nodes.len() < MAX_NODES && decoded < MAX_DECODED {
+    let mut left = MAX_NODES;
+    while pos < data.len() {
+        if left == 0 || decoded >= MAX_DECODED {
+            nodes.push(Node::note("(more is not shown)"));
+            break;
+        }
+        left -= 1;
         let start = pos;
         let Some(&[first, second]) = data.get(pos..pos + 2) else { break };
         pos += 2;
@@ -967,6 +1003,7 @@ fn websocket(data: &[u8], mut pos: usize) -> Vec<Node> {
             _ => "reserved",
         };
         let mut children = content(&payload, "");
+        trim(&mut children, &mut left);
         without_ranges(&mut children);
         nodes.push(Node::new(format!("WebSocket {kind}, {len} bytes"), start..pos).with(children));
     }
@@ -1119,6 +1156,24 @@ mod tests {
         let parts = h2_parts(&data, b"");
         assert!(parts[2..].iter().map(|p| p.data.len()).sum::<usize>() < MAX_DECODED + 250 * gz.len());
         assert!(parts.last().unwrap().title.contains("50 more requests"), "{}", parts.last().unwrap().title);
+    }
+
+    #[test]
+    fn no_flow_can_make_an_endless_tree() {
+        let fields = b"\x08\x01".repeat(5000);
+        let frame = [b"\x82\x7e\x27\x10".as_slice(), &fields].concat();
+        let chunk = |data: Vec<u8>| Chunk { from_client: false, ms: 0, data };
+        let web = [b"HTTP/1.1 101 X\r\n\r\n".as_slice(), &frame.repeat(100)].concat();
+        let flow = |kind: &str| Flow { kind: kind.into(), status: 101, ..Flow::default() };
+        let udp: Vec<Chunk> = (0..600).map(|_| chunk(fields.clone())).collect();
+        let lines = b"a\n".repeat(50_000);
+        for (kind, chunks) in [("http", vec![chunk(web)]), ("udp", udp), ("tcp", vec![chunk(lines)])] {
+            let parts = decode(&flow(kind), &chunks);
+            let total: usize = parts.iter().map(|p| count(&p.nodes)).sum();
+            assert!((5000..12_000).contains(&total), "{kind}: {total}");
+            let text: String = parts.iter().map(|p| p.title.clone() + &as_text(&p.nodes)).collect();
+            assert!(text.contains("not shown"), "{kind}");
+        }
     }
 
     #[test]
