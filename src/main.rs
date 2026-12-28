@@ -1,0 +1,212 @@
+//! SharkHook: see, decode, hold and resend the traffic of apps you are allowed to test.
+#![deny(unsafe_code)]
+// ponytail: the `ring` TLS backend (flagged by rustls for having no post-quantum key exchange)
+// keeps the binary small and cross-compiles cleanly; aws-lc-rs is the upgrade.
+#![allow(deprecated)]
+
+mod ca;
+mod decode;
+mod gui;
+mod pcap;
+mod proxy;
+mod store;
+mod wire;
+
+use std::{
+    error::Error,
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+};
+
+use proxy::{Mode, Proxy, forward_spec};
+use store::Store;
+
+const HELP: &str = "sharkhook - see, decode and resend the traffic of the apps you test
+
+  sharkhook                     open the window
+  sharkhook run                 proxy without a window
+  sharkhook list [TEXT]         captured flows
+  sharkhook show ID             decoded view of one flow
+  sharkhook resend ID           send an HTTP request again
+  sharkhook pcap FILE [ID...]   export for Wireshark (holds decrypted secrets)
+  sharkhook ca                  path of the certificate to trust
+
+Listeners (window and run):
+  --listen ADDR                HTTP/HTTPS proxy, default 127.0.0.1:8080 ('none' for no proxy)
+  --tcp PORT=HOST:PORT         forward TCP and record it
+  --tls PORT=HOST:PORT         same, decrypting TLS in between
+  --udp PORT=HOST:PORT         forward UDP and record it
+
+Other options:
+  --project DIR                where flows are kept
+  --insecure                   accept any server certificate
+  --raw client|server          show: print the captured bytes of one side
+  --file FILE                  resend: send the bytes in FILE instead
+
+Only test systems you are authorised to test.";
+
+#[derive(Default)]
+struct Options {
+    words: Vec<String>,
+    listen: Option<String>,
+    forwards: Vec<(String, Mode)>,
+    project: Option<PathBuf>,
+    insecure: bool,
+    raw: Option<String>,
+    file: Option<PathBuf>,
+}
+
+fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Error>> {
+    let mut o = Options::default();
+    while let Some(a) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--listen" => o.listen = Some(value()?),
+            "--tcp" | "--tls" | "--udp" => {
+                let (listen, target) = forward_spec(&value()?, a == "--tls")?;
+                let mode = match a.as_str() {
+                    "--tcp" => Mode::Tcp(target),
+                    "--tls" => Mode::Tls(target),
+                    _ => Mode::Udp(target),
+                };
+                o.forwards.push((listen, mode));
+            }
+            "--project" => o.project = Some(value()?.into()),
+            "--insecure" => o.insecure = true,
+            "--raw" => o.raw = Some(value()?),
+            "--file" => o.file = Some(value()?.into()),
+            "-h" | "--help" => o.words.insert(0, "help".into()),
+            _ if a.starts_with('-') => return Err(format!("unknown option {a}; see sharkhook --help").into()),
+            _ => o.words.push(a),
+        }
+    }
+    Ok(o)
+}
+
+/// Where the certificate authority and the default project live.
+fn home() -> Result<PathBuf, Box<dyn Error>> {
+    if let Some(dir) = std::env::var_os("SHARKHOOK_HOME") {
+        return Ok(dir.into());
+    }
+    Ok(std::env::home_dir().ok_or("no home directory; set SHARKHOOK_HOME")?.join(".sharkhook"))
+}
+
+fn open_proxy(o: &Options) -> Result<Arc<Proxy>, Box<dyn Error>> {
+    let home = home()?;
+    let ca = ca::Ca::load_or_create(&home)?;
+    let store = Store::open(&o.project.clone().unwrap_or_else(|| home.join("project")))?;
+    Ok(Arc::new(Proxy::new(store, ca, o.insecure)))
+}
+
+/// Starts every listener asked for. Must run inside the tokio runtime.
+fn start(proxy: &Arc<Proxy>, listen: Option<&str>, forwards: Vec<(String, Mode)>) -> Result<(), Box<dyn Error>> {
+    let http = listen.unwrap_or("127.0.0.1:8080");
+    let http = (http != "none").then(|| (http.to_string(), Mode::Http));
+    for (addr, mode) in http.into_iter().chain(forwards) {
+        proxy.listen(&addr, mode).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn command(o: Options) -> Result<(), Box<dyn Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let mut out = io::stdout();
+    let word = o.words.first().map(String::as_str).unwrap_or_default().to_string();
+    match word.as_str() {
+        "help" => writeln!(out, "{HELP}")?,
+        "ca" => writeln!(out, "{}", ca::Ca::load_or_create(&home()?)?.path.display())?,
+        "" => {
+            let proxy = open_proxy(&o)?;
+            let _inside = runtime.enter();
+            // A port in use is shown in the window instead of closing it.
+            let problem = start(&proxy, o.listen.as_deref(), o.forwards).err().map(|e| e.to_string());
+            gui::run(proxy, runtime.handle().clone(), problem)?;
+        }
+        "run" => {
+            let proxy = open_proxy(&o)?;
+            runtime.block_on(async {
+                start(&proxy, o.listen.as_deref(), o.forwards)?;
+                for l in proxy.listening.lock().unwrap().iter() {
+                    writeln!(out, "listening on {} ({})", l.addr, l.what)?;
+                    if !l.addr.ip().is_loopback() {
+                        writeln!(out, "warning: other machines can reach {} and use it", l.addr)?;
+                    }
+                }
+                writeln!(out, "certificate: {}", proxy.ca.path.display())?;
+                writeln!(out, "project: {}", proxy.store.dir.display())?;
+                out.flush()?;
+                std::future::pending::<Result<(), Box<dyn Error>>>().await
+            })?;
+        }
+        "list" | "show" | "resend" | "pcap" => {
+            let dir = o.project.clone().map_or_else(|| home().map(|h| h.join("project")), Ok)?;
+            if !dir.join("index.tsv").exists() {
+                return Err(format!("nothing captured in {}", dir.display()).into());
+            }
+            let proxy = open_proxy(&o)?;
+            let store = &proxy.store;
+            let id = |w: &String| w.parse::<u64>().map_err(|_| format!("{w} is not a flow number"));
+            if word == "list" {
+                for flow in store.flows().iter() {
+                    let line = flow.summary();
+                    if o.words.get(1).is_none_or(|t| line.contains(t)) {
+                        writeln!(out, "{line}")?;
+                    }
+                }
+            } else if word == "pcap" {
+                let path = PathBuf::from(o.words.get(1).ok_or("pcap needs a file name")?);
+                let mut ids = o.words[2..].iter().map(id).collect::<Result<Vec<_>, _>>()?;
+                if ids.is_empty() {
+                    ids = store.flows().iter().map(|f| f.id).collect();
+                }
+                pcap::export(store, &ids, &path)?;
+                writeln!(out, "{} flows written to {}", ids.len(), path.display())?;
+            } else {
+                let mut wanted = id(o.words.get(1).ok_or("which flow? see sharkhook list")?)?;
+                if word == "resend" {
+                    let request = match &o.file {
+                        Some(path) => std::fs::read(path)?,
+                        None => store::joined(&store.chunks(wanted)?, true),
+                    };
+                    wanted = runtime.block_on(proxy.resend(wanted, request))?;
+                }
+                let flow = store.get(wanted).ok_or("no such flow")?;
+                let chunks = store.chunks(wanted)?;
+                match o.raw.as_deref() {
+                    Some(side @ ("client" | "server")) => out.write_all(&store::joined(&chunks, side == "client"))?,
+                    Some(_) => return Err("--raw takes client or server".into()),
+                    None => {
+                        writeln!(out, "{}", flow.summary())?;
+                        if store.is_cut(wanted) {
+                            writeln!(out, "(only the first 16 MiB were kept)")?;
+                        }
+                        for part in decode::decode(&flow, &chunks) {
+                            let mut text = String::new();
+                            decode::tree_text(&part.nodes, 0, &mut text);
+                            write!(out, "\n== {} ==\n{text}", part.title)?;
+                        }
+                    }
+                }
+            }
+            out.flush()?;
+        }
+        other => return Err(format!("unknown command {other}; see sharkhook --help").into()),
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match options(std::env::args().skip(1)).and_then(command) {
+        Ok(()) => ExitCode::SUCCESS,
+        // The reader of our output (`| head`) went away.
+        Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) => {
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("sharkhook: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
