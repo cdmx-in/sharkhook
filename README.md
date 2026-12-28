@@ -1,35 +1,78 @@
-# SharkHook
+<p align="center">
+  <img src="docs/art/hero.svg" width="100%" alt="SharkHook: see what an app sends and receives, and change it on the way">
+</p>
+
+<p align="center">
+  <img alt="Made with Rust" src="https://img.shields.io/badge/made_with-Rust-0F1519?style=flat-square&logo=rust">
+  <img alt="Windows and Linux" src="https://img.shields.io/badge/runs_on-Windows_%7C_Linux-0A666B?style=flat-square">
+  <img alt="HTTP, HTTPS, SOCKS5, TCP and UDP" src="https://img.shields.io/badge/HTTP_%C2%B7_HTTPS_%C2%B7_SOCKS5_%C2%B7_TCP_%C2%B7_UDP-16998A?style=flat-square">
+  <img alt="One file, under 10 MB" src="https://img.shields.io/badge/one_file-under_10_MB-6FD3C1?style=flat-square">
+  <img alt="Private preview" src="https://img.shields.io/badge/status-private_preview-D9730D?style=flat-square">
+</p>
+
+<p align="center">
+  <a href="#-get-it">Get it</a> ·
+  <a href="#-start">Start</a> ·
+  <a href="#-what-it-does">What it does</a> ·
+  <a href="#-recipes">Recipes</a> ·
+  <a href="#-command-line">Command line</a> ·
+  <a href="#-limits">Limits</a>
+</p>
 
 SharkHook shows you what an app sends and receives, and lets you change it on the way. One small program for Linux
 and Windows, with a window and a command line.
 
-![The window: a list of flows on the left, a decoded request with its bytes on the right](docs/window-dark.png)
+> [!CAUTION]
+> **Only test systems you own or are allowed to test.**
 
-**Only test systems you own or are allowed to test.**
+<p align="center">
+  <img src="docs/demo.gif" width="100%" alt="Holding a request, changing quantity from 2 to 5, sending it on and reading the server's answer">
+  <br>
+  <sub>Hold a request, change it, send it on, and read what the server answered.</sub>
+</p>
 
-## What it does
+## <img src="docs/art/what.svg" width="24" height="24" alt="" align="top"> What it does
 
-- **HTTP and HTTPS proxy** on `127.0.0.1:8080`. Requests and responses are kept byte for byte.
-- **SOCKS5** on the same port, for TCP and UDP to any number of servers.
-- **Android devices** connected over ADB: one command or button points them here and puts them back afterwards.
-- **TCP, TLS and UDP forwarders** for apps without proxy settings. TLS is decrypted in the middle.
-- **Transparent listener** for apps that ignore proxy settings, with a small DNS server to bring them in.
-- **Decoders** with a field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames
-  and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, ADB (Android
-  Debug Bridge) with its shell and file streams, JSON, form data, gzip, deflate, Brotli and Zstandard.
-- **Hold** a request, edit it, then forward or drop it. **Resend** a recorded request with changes.
-- **Hold and edit binary messages** on TCP, TLS and UDP flows, in either direction, as hex or as Protocol Buffers
-  fields.
-- **Export to `.pcap`** to use Wireshark's decoders on the decrypted traffic.
+| | Feature | What you get |
+|:-:|---|---|
+| <img src="docs/art/web.svg" width="20" height="20" alt="" align="top"> | **HTTP and HTTPS proxy** | On `127.0.0.1:8080`. Requests and responses are kept byte for byte. |
+| <img src="docs/art/socks.svg" width="20" height="20" alt="" align="top"> | **SOCKS5** | On the same port, for TCP and UDP to any number of servers. |
+| <img src="docs/art/android.svg" width="20" height="20" alt="" align="top"> | **Android devices** | Connected over ADB: one command or button points them here and puts them back afterwards. |
+| <img src="docs/art/forward.svg" width="20" height="20" alt="" align="top"> | **TCP, TLS and UDP forwarders** | For apps without proxy settings. TLS is decrypted in the middle. |
+| <img src="docs/art/transparent.svg" width="20" height="20" alt="" align="top"> | **Transparent listener** | For apps that ignore proxy settings, with a small DNS server to bring them in. |
+| <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Decoders** | A field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, ADB (Android Debug Bridge) with its shell and file streams, JSON, form data, gzip, deflate, Brotli and Zstandard. |
+| <img src="docs/art/hold.svg" width="20" height="20" alt="" align="top"> | **Hold** | Stop a request, edit it, then forward or drop it. On TCP, TLS and UDP flows, hold and edit binary messages in either direction, as hex or as Protocol Buffers fields. |
+| <img src="docs/art/resend.svg" width="20" height="20" alt="" align="top"> | **Resend** | Send a recorded request again, with changes. |
+| <img src="docs/art/export.svg" width="20" height="20" alt="" align="top"> | **Export to `.pcap`** | Use Wireshark's decoders on the decrypted traffic. |
 
-## Start
+## <img src="docs/art/get.svg" width="24" height="24" alt="" align="top"> Get it
 
-Run `sharkhook` to open the window, then press **Open test browser**. It starts Chrome, Chromium, Edge or Brave with
-a profile of its own, already set to use SharkHook and to accept its certificate. Nothing is installed on your system.
-From the command line, `sharkhook browser` does both at once.
+Download from [Releases](https://github.com/cdmx-in/sharkhook/releases) and check the file against `SHA256SUMS`.
+There is nothing to install.
 
-Every request appears in the list. Search it, filter it by type or result, sort it by any column, and pick a line to
-look inside.
+| System | File | First run |
+|---|---|---|
+| Windows | `sharkhook-windows-x86_64.exe` | Not code-signed yet, so SmartScreen will warn. |
+| Linux | `sharkhook-linux-x86_64` | `chmod +x sharkhook-linux-x86_64` |
+
+The commands below call the program `sharkhook`: rename the file, or type its full name.
+
+## <img src="docs/art/start.svg" width="24" height="24" alt="" align="top"> Start
+
+1. Run `sharkhook` to open the window.
+2. Press **Open test browser**. It starts Chrome, Chromium, Edge or Brave with a profile of its own, already set to use
+   SharkHook and to accept its certificate. Nothing is installed on your system. From the command line,
+   `sharkhook browser` does both at once.
+3. Every request appears in the list. Search it, filter it by type or result, sort it by any column, and pick a line to
+   look inside.
+
+For another app, set its HTTP and HTTPS proxy to `127.0.0.1:8080` and make it trust the certificate printed by
+`sharkhook ca` (also at `http://127.0.0.1:8080/ca.pem`).
+
+<a name="test-browser"></a>
+<details>
+<summary><img src="docs/art/browser.svg" width="20" height="20" alt="" align="top">&nbsp; <b>The test browser</b>: what happens when you have none, and the warning bar it shows</summary>
+<br>
 
 If none of them is installed, the window offers to download Google's Chrome for Testing (about 210 MB, 420 MB on
 disk) into `~/.sharkhook/browser`; `sharkhook browser --download` does the same. It does not update itself: run that
@@ -38,10 +81,9 @@ command again for a newer one, or delete the folder to remove it. Once downloade
 The browser shows a bar about the unsupported flag `--ignore-certificate-errors-spki-list`. That is expected: the
 flag makes this browser, and nothing else on your system, accept certificates from your SharkHook's own authority.
 
-For another app, set its HTTP and HTTPS proxy to `127.0.0.1:8080` and make it trust the certificate printed by
-`sharkhook ca` (also at `http://127.0.0.1:8080/ca.pem`).
+</details>
 
-### The window
+## <img src="docs/art/window.svg" width="24" height="24" alt="" align="top"> The window
 
 - **Hold requests** makes each request wait for you, all of them or only addresses with a certain text. What waits is
   orange, and nothing else is.
@@ -61,7 +103,14 @@ For another app, set its HTTP and HTTPS proxy to `127.0.0.1:8080` and make it tr
 
 ![A held request in light colours, being edited before it goes on](docs/held-light.png)
 
-### SOCKS5
+## <img src="docs/art/recipes.svg" width="24" height="24" alt="" align="top"> Recipes
+
+Open the one you need.
+
+<a name="socks5"></a>
+<details>
+<summary><img src="docs/art/socks.svg" width="20" height="20" alt="" align="top">&nbsp; <b>SOCKS5</b>: for apps that speak something other than HTTP</summary>
+<br>
 
 The same address is also a SOCKS5 proxy without a password, for apps that speak something other than HTTP:
 
@@ -73,7 +122,12 @@ TLS is decrypted and HTTP is read as usual; everything else is recorded as a str
 too: each server a client talks to becomes one flow. Let the app send host names (`socks5h`) if it can. If it
 connects by address, flows show the name from the TLS handshake, or the address when there is none.
 
-### Forwarders
+</details>
+
+<a name="forwarders"></a>
+<details>
+<summary><img src="docs/art/forward.svg" width="20" height="20" alt="" align="top">&nbsp; <b>Forwarders</b>: for an app without proxy settings</summary>
+<br>
 
 For an app without proxy settings, press **Add a listener** and point the app at its port. On the command line:
 
@@ -81,7 +135,12 @@ For an app without proxy settings, press **Add a listener** and point the app at
 sharkhook run --tcp 9000=db.internal:5432 --udp 5300=10.0.0.1:53 --tls 8443=broker.example:8883
 ```
 
-### Android
+</details>
+
+<a name="android"></a>
+<details>
+<summary><img src="docs/art/android.svg" width="20" height="20" alt="" align="top">&nbsp; <b>Android</b>: capture a phone or tablet over USB</summary>
+<br>
 
 Turn on USB debugging on the device, connect it, then press **Android** in the window or run:
 
@@ -104,9 +163,14 @@ What it cannot show you:
   allow them (usually debug builds), and rooted devices or emulators with the certificate in the system store.
 - Apps that pin their certificate refuse the connection.
 - Apps that ignore the system proxy, and QUIC (HTTP/3), do not pass through SharkHook. For the first kind, see
-  [Apps that ignore proxy settings](#apps-that-ignore-proxy-settings).
+  [Apps that ignore proxy settings](#transparent).
 
-### ADB itself
+</details>
+
+<a name="adb"></a>
+<details>
+<summary><img src="docs/art/adb.svg" width="20" height="20" alt="" align="top">&nbsp; <b>ADB itself</b>: see what the tools and a device say to each other</summary>
+<br>
 
 To see what tools and a device say to each other, put a forwarder in between. They are recognised and decoded:
 messages in order, then the bytes of each `shell:`, `sync:` or other stream put together.
@@ -126,7 +190,12 @@ adb connect 127.0.0.1:15555
 Wireless debugging with a pairing code (Android 11 and newer) is encrypted with keys only `adb` and the device have.
 It cannot be decoded. USB is not captured either; the first example shows those commands on their way to the server.
 
-### Apps that ignore proxy settings
+</details>
+
+<a name="transparent"></a>
+<details>
+<summary><img src="docs/art/transparent.svg" width="20" height="20" alt="" align="top">&nbsp; <b>Apps that ignore proxy settings</b>: transparent listener, DNS and iptables</summary>
+<br>
 
 Many desktop, mobile and game clients connect straight to their server. A transparent listener accepts them as if it
 were that server, and finds the real one from the name in the TLS handshake or the `Host` header:
@@ -182,7 +251,12 @@ gateway, listen on `0.0.0.0:8443` and use `-A PREROUTING -i INTERFACE` without t
 Browsers and many apps try HTTP/3 (UDP) first, which goes past all of this. Block UDP port 443 for the app and it
 falls back to TCP.
 
-### Hold and edit binary messages
+</details>
+
+<a name="binary"></a>
+<details>
+<summary><img src="docs/art/hold.svg" width="20" height="20" alt="" align="top">&nbsp; <b>Hold and edit binary messages</b>: TCP, TLS and UDP, as hex or Protocol Buffers</summary>
+<br>
 
 Every listener at the bottom of the window has two switches, **Hold from app** and **Hold from server**. While one is
 on, messages in that direction wait in the window. The other direction goes on.
@@ -211,7 +285,9 @@ on, messages in that direction wait in the window. The other direction goes on.
 Switching off, or stopping the listener, forwards what waits, unchanged. When a connection breaks, its held messages
 go away.
 
-## Command line
+</details>
+
+## <img src="docs/art/cli.svg" width="24" height="24" alt="" align="top"> Command line
 
 ```
 sharkhook                     Open the window
@@ -225,16 +301,21 @@ sharkhook pcap FILE [ID...]   Save flows for Wireshark
 sharkhook --help              Everything else
 ```
 
-## Your data
+## <img src="docs/art/data.svg" width="24" height="24" alt="" align="top"> Your data
 
-Flows are stored in `~/.sharkhook/project` (change with `--project`). They hold passwords, cookies and tokens, as
-do `.pcap` exports. The certificate authority is made on your machine; keep `~/.sharkhook/ca.key` private, and
-remove the certificate from your trust store when you are done with it.
+> [!IMPORTANT]
+> Flows are stored in `~/.sharkhook/project` (change with `--project`). They hold passwords, cookies and tokens, as
+> do `.pcap` exports. The certificate authority is made on your machine; keep `~/.sharkhook/ca.key` private, and
+> remove the certificate from your trust store when you are done with it.
+>
+> On Linux only you can read these files. On Windows they have the rights of their folder, so keep `--project` inside your
+> user folder.
 
-On Linux only you can read these files. On Windows they have the rights of their folder, so keep `--project` inside your
-user folder.
+## <img src="docs/art/limits.svg" width="24" height="24" alt="" align="top"> Limits
 
-## Limits
+<details>
+<summary><b>Read these before you rely on it</b></summary>
+<br>
 
 - The HTTP proxy speaks HTTP/1.1. HTTP/2 clients that cannot fall back (gRPC) are passed through as a stream:
   their headers and messages are decoded, but requests cannot be held or resent one by one.
@@ -260,17 +341,21 @@ user folder.
 - Linux needs glibc 2.34 or newer. Under X11 the window also needs `libxkbcommon-x11`. The Windows program is not
   code-signed, so SmartScreen will warn.
 
-## Fonts and icons
+</details>
 
-The window uses [Atkinson Hyperlegible Next and Mono](https://www.brailleinstitute.org/freefont/) (SIL Open Font
-License 1.1) and [Phosphor](https://phosphoricons.com/) icons (MIT). Only the characters it needs are inside the
-program; other scripts use the fonts of your system. The licences are in `assets/fonts`, the design in
-[docs/design.md](docs/design.md).
-
-## Build
+## <img src="docs/art/build.svg" width="24" height="24" alt="" align="top"> Build
 
 ```sh
 scripts/release.sh   # tests, then both binaries in dist/
 ```
 
 Needs Rust (see `rust-toolchain.toml`) and, for the Windows program, mingw-w64.
+
+The header and icons are drawn by `scripts/readme-art.py`.
+
+## <img src="docs/art/fonts.svg" width="24" height="24" alt="" align="top"> Fonts and icons
+
+The window uses [Atkinson Hyperlegible Next and Mono](https://www.brailleinstitute.org/freefont/) (SIL Open Font
+License 1.1) and [Phosphor](https://phosphoricons.com/) icons (MIT). Only the characters it needs are inside the
+program; other scripts use the fonts of your system. The licences are in `assets/fonts`, the design in
+[docs/design.md](docs/design.md).
