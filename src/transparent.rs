@@ -53,10 +53,12 @@ pub fn redirect_help(addr: SocketAddr) -> String {
     let rule = |chain: &str, who: &str| {
         format!("  {table} -t nat -A {chain} -p tcp -m multiport --dports 80,443{who} -j REDIRECT --to-ports {port}\n")
     };
-    let mut out = format!("to send the connections of user APPUSER to {addr}, run as root (undo with -D for -A):\n");
+    let mut out = format!(
+        "To bring the connections of user APPUSER to {addr}, run this as root (to undo it, -D instead of -A):\n"
+    );
     out += &rule("OUTPUT", " -m owner --uid-owner APPUSER");
     if !addr.ip().is_loopback() {
-        out += "for devices that use this machine as their gateway:\n";
+        out += "For devices that use this machine as their gateway:\n";
         out += &rule("PREROUTING", "");
     }
     out
@@ -89,7 +91,7 @@ pub async fn serve(proxy: &Proxy, tcp: TcpStream, from: SocketAddr, fixed: &Targ
             return proxy.join(Box::new(client), server, t, "tcp").await;
         }
     }
-    const NO_NAME: &str = "the client names no server; give the listener one (PORT=HOST:PORT)";
+    const NO_NAME: &str = "the app names no server, so give the listener one to use (PORT=HOST:PORT)";
     match client.fill_buf().await? {
         [] => Ok(()),
         [0x16, ..] => {

@@ -610,7 +610,7 @@ impl Proxy {
         let alpn: Vec<Vec<u8>> = hello.alpn().map(|a| a.map(<[u8]>::to_vec).collect()).unwrap_or_default();
         // Listed, or an app that refuses the certificate would leave no trace.
         let untrusted = |mut flow: Flow, e: io::Error| {
-            flow.note = format!("TLS with the client failed: {e}. Does it trust the SharkHook CA?");
+            flow.note = format!("TLS with the client failed: {e}. Does it trust SharkHook's certificate?");
             self.store.add(flow);
             Ok(())
         };

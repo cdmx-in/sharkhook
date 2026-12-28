@@ -57,7 +57,7 @@ fn start(name: &str, args: &[&str], listeners: usize) -> SharkHook {
     let addrs = (0..listeners)
         .map(|_| {
             let line = lines.next().unwrap().unwrap();
-            line.strip_prefix("listening on ").unwrap().split(' ').next().unwrap().to_string()
+            line.strip_prefix("Listening on ").unwrap().split(' ').next().unwrap().to_string()
         })
         .collect();
     // Keep draining, so the program never blocks on a full pipe.
@@ -547,7 +547,7 @@ fn the_browser_command_points_the_browser_at_its_own_proxy_and_certificate() {
     let args = std::fs::read_to_string(args).unwrap();
     let args: Vec<&str> = args.lines().collect();
     let value = |name: &str| args.iter().find_map(|a| a.strip_prefix(name)).unwrap_or_else(|| panic!("{name}"));
-    assert!(text.contains(&format!("the proxy on {}\n", value("--proxy-server="))), "{text}");
+    assert!(text.contains(&format!("the proxy on {}.\n", value("--proxy-server="))), "{text}");
     assert_eq!(value("--ignore-certificate-errors-spki-list=").len(), 44);
     assert_eq!(value("--user-data-dir="), dir.join("project/browser-profile").to_str().unwrap());
     assert_eq!(args.last(), Some(&"https://example.test/"));

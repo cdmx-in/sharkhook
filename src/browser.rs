@@ -170,9 +170,9 @@ pub async fn lookup() -> io::Result<Offer> {
     let mut r = r.take(1 << 20);
     timeout(Duration::from_secs(20), relay(&mut r, &mut list, body, None))
         .await
-        .map_err(|_| bad("the list of builds timed out"))??;
+        .map_err(|_| bad("Google's list of versions did not arrive in time. Try again"))??;
     let list = String::from_utf8_lossy(&list);
-    let url = stable(&list).ok_or_else(|| bad("Google's list has no build for this system"))?.to_string();
+    let url = stable(&list).ok_or_else(|| bad("Google has no version for this system"))?.to_string();
     match request("HEAD", &url).await?.1 {
         Body::Len(size) if size <= MAX_ZIP => Ok(Offer { url, size }),
         _ => Err(bad("the download has no usable size")),
@@ -182,17 +182,19 @@ pub async fn lookup() -> io::Result<Offer> {
 /// Downloads and unpacks into `home/browser`, replacing an earlier download. `progress` gets whole megabytes.
 pub async fn download(offer: &Offer, home: PathBuf, progress: impl Fn(u64)) -> io::Result<()> {
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = ONE.try_lock().map_err(|_| bad("a download is already running"))?;
+    let _one = ONE.try_lock().map_err(|_| bad("A download is already running"))?;
     let (mut r, body) = request("GET", &offer.url).await?;
     if body != Body::Len(offer.size) {
-        return Err(bad("the download changed size, try again"));
+        return Err(bad("The download changed on the way. Try again"));
     }
     // ponytail: the whole zip in memory (about 210 MB for a moment), so an interrupted download leaves no file.
     let mut zip = Vec::with_capacity(offer.size as usize);
     while (zip.len() as u64) < offer.size {
-        let got = timeout(Duration::from_secs(30), r.fill_buf()).await.map_err(|_| bad("the download stalled"))??;
+        let got = timeout(Duration::from_secs(30), r.fill_buf())
+            .await
+            .map_err(|_| bad("The download stopped. Check your connection and try again"))??;
         if got.is_empty() {
-            return Err(bad("the download was cut short"));
+            return Err(bad("The connection broke before the end. Try again"));
         }
         let (n, before) = (got.len(), zip.len() / 1_000_000);
         zip.extend_from_slice(got);
@@ -227,7 +229,7 @@ fn install(zip: &[u8], home: &Path) -> io::Result<()> {
 
 /// Unpacks plain files and folders; anything else in the zip is an error.
 fn unzip(zip: &[u8], into: &Path) -> io::Result<()> {
-    let broken = || bad("the zip file is damaged");
+    let broken = || bad("The download is damaged. Try again");
     let number = |at: usize, len: usize| {
         let bytes = zip.get(at..at + len).ok_or_else(broken)?;
         Ok::<_, io::Error>(bytes.iter().rev().fold(0, |n, &b| n << 8 | b as usize))

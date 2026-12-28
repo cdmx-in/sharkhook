@@ -229,7 +229,7 @@ fn an_unplugged_device_is_reported_and_undone_when_it_is_back() {
 #[test]
 fn what_cannot_be_put_back_is_not_changed() {
     let cases = [
-        ("devices", "", "no Android device found"),
+        ("devices", "", "No Android device was found"),
         ("devices", "X1\tunauthorized\n", "accept the USB debugging question"),
         ("devices", "X1\tdevice\nX2\tdevice\n", "--serial): X1, X2"),
         ("global_proxy_pac_url", "http://corp/p.pac", "proxy script"),

@@ -65,6 +65,8 @@ struct Gui {
     inside: bool,
     show_held: bool,
     held_before: (usize, u64),
+    /// Where the proxy listened last.
+    proxy_was: Option<SocketAddr>,
     /// Decided by the height of the window until the user does.
     listeners_open: Option<bool>,
     /// Set by dragging; until then there is room for every listener.
@@ -163,11 +165,11 @@ impl App {
         }
     }
 
-    fn start_proxy(&self) {
+    fn start_proxy(&self, was: Option<SocketAddr>) {
         let _inside = self.runtime.enter();
-        // Any free port when the usual one is taken.
-        let started =
-            self.proxy.listen(DEFAULT_LISTEN, Mode::Http).or_else(|_| self.proxy.listen("127.0.0.1:0", Mode::Http));
+        // Where apps already look for it, or any free port when that one is taken.
+        let usual = was.map_or(DEFAULT_LISTEN.into(), |a| a.to_string());
+        let started = self.proxy.listen(&usual, Mode::Http).or_else(|_| self.proxy.listen("127.0.0.1:0", Mode::Http));
         match started {
             Ok(addr) => self.notices.say("listen", Tone::Good, format!("The proxy is listening on {addr}.")),
             Err(e) => self.notices.say("listen", Tone::Bad, format!("The proxy could not start: {e}.")),
@@ -262,6 +264,7 @@ impl Gui {
             inside: false,
             show_held: false,
             held_before: (0, 0),
+            proxy_was: None,
             listeners_open: None,
             listeners_height: None,
             split: 0.48,
@@ -285,7 +288,9 @@ impl Gui {
                 ui.label(strong("SharkHook").size(16.0));
                 ui.add_space(6.0);
             }
-            match self.app.proxy.http_addr() {
+            let now = self.app.proxy.http_addr();
+            self.proxy_was = now.or(self.proxy_was);
+            match now {
                 Some(addr) => {
                     let tip = "The proxy is listening here. Click to copy the address.";
                     if choice(ui, true, icon::TCP, &addr.to_string()).on_hover_text(tip).clicked() {
@@ -308,7 +313,7 @@ impl Gui {
                     ui.label(RichText::new(format!("{}  No proxy", icon::BAD)).color(c.bad))
                         .on_hover_text("Apps and the test browser cannot reach SharkHook until it runs.");
                     if button(ui, Look::Primary, icon::START, "Start proxy").clicked() {
-                        self.app.start_proxy();
+                        self.app.start_proxy(self.proxy_was);
                     }
                 }
             }
@@ -654,7 +659,8 @@ mod tests {
         ctx: Context,
         size: egui::Vec2,
         time: f64,
-        typed: String,
+        /// What the next frame gets.
+        events: Vec<egui::Event>,
         _runtime: tokio::runtime::Runtime,
     }
 
@@ -683,7 +689,7 @@ mod tests {
             };
             let ctx = Context::default();
             theme::install(&ctx);
-            Rig { gui: Gui::new(app), ctx, size, time: 1.0, typed: String::new(), _runtime: runtime }
+            Rig { gui: Gui::new(app), ctx, size, time: 1.0, events: Vec::new(), _runtime: runtime }
         }
 
         fn flow(&self, flow: Flow, up: &[u8], down: &[u8]) -> u64 {
@@ -701,10 +707,7 @@ mod tests {
             for _ in 0..60 {
                 self.time += 0.05;
                 let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), self.size));
-                let events = match std::mem::take(&mut self.typed) {
-                    text if text.is_empty() => Vec::new(),
-                    text => vec![egui::Event::Text(text)],
-                };
+                let events = std::mem::take(&mut self.events);
                 let input =
                     RawInput { events, screen_rect, time: Some(self.time), focused: true, ..RawInput::default() };
                 let mut output = self.ctx.run_ui(input, |ui| self.gui.draw(ui));
@@ -823,11 +826,16 @@ mod tests {
             format!("POST {path} HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 13\r\n\r\n{{\"quantity\":2}}");
         let post = Flow { method: "POST".into(), path: path.into(), status: 201, note: "edited".into(), ..web.clone() };
         let post = rig.flow(post, request.as_bytes(), b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}");
-        let note =
-            "TLS with the client failed: the client did not accept the certificate. Does it trust the SharkHook CA?";
+        let note = "TLS with the client failed: the client did not accept the certificate. Does it trust SharkHook's certificate?";
         let failed = rig.flow(Flow { kind: "tls".into(), note: note.into(), ..web.clone() }, b"", b"");
         let stream = rig.flow(Flow { kind: "tcp".into(), port: 7000, ..web }, b"\x08\x96\x01\x12\x02hi", b"\0\x01");
         rig.check("list", &mut wrong);
+        for (key, id) in [(Key::End, stream), (Key::ArrowUp, failed), (Key::Home, post)] {
+            let (pressed, repeat, modifiers) = (true, false, Modifiers::NONE);
+            rig.events = vec![egui::Event::Key { key, physical_key: None, pressed, repeat, modifiers }];
+            rig.settle();
+            assert_eq!(rig.gui.selected, Some(id), "{key:?}");
+        }
         for (name, id) in [("web flow", post), ("failed flow", failed), ("stream", stream)] {
             rig.gui.select(id);
             rig.gui.inside = true;
@@ -868,7 +876,7 @@ mod tests {
         // The first letter makes the text invalid. The next ones must still arrive.
         let editor = Id::new(("editor", (true, 0_usize, "held message")));
         rig.ctx.memory_mut(|m| m.request_focus(editor));
-        rig.typed = "x".into();
+        rig.events = vec![egui::Event::Text("x".into())];
         rig.check("held message with a mistake", &mut wrong);
         assert_eq!(rig.ctx.memory(|m| m.focused()), Some(editor));
         assert!(rig.gui.held.has_mistake());

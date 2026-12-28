@@ -119,8 +119,10 @@ impl Form {
             Kind::Dns => "53",
             _ => "9000",
         };
-        let hint = "A port alone can only be used from this machine. Write 0.0.0.0:9000 to let other devices in.";
-        let first = row(ui, "Listen on port", hint, &mut self.listen, example);
+        let hint = format!(
+            "A port alone can only be used from this machine. Write 0.0.0.0:{example} to let other devices in."
+        );
+        let first = row(ui, "Listen on port", &hint, &mut self.listen, example);
         if !self.touched {
             self.touched = true;
             first.request_focus();

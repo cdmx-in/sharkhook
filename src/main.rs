@@ -30,45 +30,47 @@ use dns::{Names, plain};
 use proxy::{DEFAULT_LISTEN, Mode, Proxy, forward_spec, listen_addr};
 use store::Store;
 
-const HELP: &str = "sharkhook - see, decode and resend the traffic of the apps you test
+const HELP: &str = "SharkHook shows you what an app sends and receives, and lets you change it.
 
-  sharkhook                     open the window
-  sharkhook run                 proxy without a window
-  sharkhook browser [URL...]    proxy and a browser set up to use it, until you close the browser
-  sharkhook browser --download  fetch Google's Chrome for Testing, for when no browser is installed
-  sharkhook android             proxy, with an Android device connected over ADB pointed at it
-  sharkhook android --off       put such a device back after a crash or an unplugged cable
-  sharkhook list [TEXT]         captured flows
-  sharkhook show ID             decoded view of one flow
-  sharkhook resend ID           send an HTTP request again
-  sharkhook pcap FILE [ID...]   export for Wireshark (holds decrypted secrets)
-  sharkhook ca                  path of the certificate to trust
+  sharkhook                     Open the window
+  sharkhook browser [URL...]    Open a test browser that is ready to use, and record until you close it
+  sharkhook browser --download  Get Google's Chrome for Testing, if you have no browser it can use
+  sharkhook android             Record the web traffic of an Android device connected with USB debugging
+  sharkhook android --off       Put a device back after a crash or an unplugged cable
+  sharkhook run                 Record without a window, until you press Ctrl-C
 
-Listeners (window, run, browser and android):
-  --listen ADDR                HTTP, HTTPS and SOCKS5 proxy, default 127.0.0.1:8080 ('none' for no proxy);
-                               for browser, any free port
-  --tcp PORT=HOST:PORT         forward TCP and record it
-  --tls PORT=HOST:PORT         same, decrypting TLS in between
-  --udp PORT=HOST:PORT         forward UDP and record it
+Look at what was recorded:
+  sharkhook list [TEXT]         List the flows, or only those that contain TEXT
+  sharkhook show ID             Decode one flow
+  sharkhook resend ID           Send a request again
+  sharkhook pcap FILE [ID...]   Save flows for Wireshark. The file holds decrypted traffic
+  sharkhook ca                  Print where the certificate is that your app must trust
+
+Where apps connect (window, run, browser and android):
+  --listen ADDR                 The HTTP, HTTPS and SOCKS5 proxy. Normally 127.0.0.1:8080, or any free port
+                                for browser. 'none' leaves it out
+  --tcp PORT=HOST:PORT          Pass TCP connections on to one server
+  --tls PORT=HOST:PORT          The same, and decrypt TLS on the way
+  --udp PORT=HOST:PORT          Pass UDP datagrams on to one server
   --transparent PORT[=HOST:PORT]
-                               for apps that ignore proxy settings: finds the server from the TLS or
-                               Host name, or an iptables REDIRECT. HOST gets everything else
-  --dns ADDR:PORT              answer DNS: names given with --dns-name get SharkHook's address,
-                               the rest goes to --resolver
+                                For apps that ignore proxy settings. Finds the server from the name the app
+                                asks for, or from an iptables REDIRECT. Anything else goes to HOST
+  --dns ADDR:PORT               A DNS server that leads the names given with --dns-name here, and asks
+                                --resolver for the rest
 
-Names (when a hosts file or DNS points a name at SharkHook):
-  --resolve NAME=IP            the real address of NAME
-  --resolver IP[:PORT]         DNS server to ask for real addresses
-  --dns-name NAME              a name --dns answers; *.NAME for everything below it
+Names, for when a hosts file or DNS leads them here:
+  --resolve NAME=IP             The real address of NAME
+  --resolver IP[:PORT]          The DNS server to ask for real addresses
+  --dns-name NAME               A name for --dns. *.NAME stands for everything below it
 
-Other options:
-  --project DIR                where flows are kept
-  --insecure                   accept any server certificate
-  --serial SERIAL              android: which device, when several are connected
-  --raw client|server          show: print the captured bytes of one side
-  --file FILE                  resend: send the bytes in FILE instead
+More:
+  --project DIR                 Keep the flows in DIR
+  --insecure                    Accept any certificate from servers
+  --serial SERIAL               android: which device, if several are connected
+  --raw client|server           show: print the bytes that side sent, and nothing else
+  --file FILE                   resend: send what is in FILE instead
 
-Only test systems you are authorised to test.";
+Only test systems you own or are allowed to test.";
 
 #[derive(Default)]
 struct Options {
@@ -88,7 +90,7 @@ struct Options {
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Error>> {
     let mut o = Options::default();
     while let Some(a) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{a} needs a value"));
+        let mut value = || args.next().ok_or_else(|| format!("{a} needs a value after it. See: sharkhook --help"));
         match a.as_str() {
             "--listen" => o.listen = Some(value()?),
             "--tcp" | "--tls" | "--udp" => {
@@ -112,13 +114,17 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
             "--dns-name" => o.names.ours.push(plain(&value()?)),
             "--resolve" => {
                 let v = value()?;
-                let (name, ip) = v.split_once('=').ok_or("--resolve takes NAME=IP")?;
-                o.names.fixed.insert(plain(name), ip.parse().map_err(|_| format!("{ip} is not an IP address"))?);
+                let (name, ip) = v
+                    .split_once('=')
+                    .ok_or("--resolve needs a name and its address, like api.example.com=192.0.2.7")?;
+                o.names
+                    .fixed
+                    .insert(plain(name), ip.parse().map_err(|_| format!("{ip} is not an IP address, like 192.0.2.7"))?);
             }
             "--resolver" => {
                 let v = value()?;
                 o.names.upstream =
-                    Some(dns::resolver(&v).ok_or(format!("--resolver takes an IP address or IP:PORT, not {v}"))?);
+                    Some(dns::resolver(&v).ok_or(format!("--resolver needs an IP address, like 1.1.1.1, not {v}"))?);
             }
             "--project" => o.project = Some(value()?.into()),
             "--insecure" => o.insecure = true,
@@ -128,12 +134,14 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
             "--serial" => o.serial = Some(value()?),
             "--off" => o.off = true,
             "-h" | "--help" => o.words.insert(0, "help".into()),
-            _ if a.starts_with('-') => return Err(format!("unknown option {a}; see sharkhook --help").into()),
+            _ if a.starts_with('-') => return Err(format!("There is no option {a}. See: sharkhook --help").into()),
             _ => o.words.push(a),
         }
     }
     if o.names.upstream.is_none() && o.forwards.iter().any(|(_, m)| matches!(m, Mode::Dns { .. })) {
-        return Err("--dns needs --resolver IP, the DNS server that answers everything else".into());
+        return Err(
+            "--dns also needs --resolver, the DNS server to ask for all other names, like --resolver 1.1.1.1".into()
+        );
     }
     Ok(o)
 }
@@ -143,7 +151,9 @@ fn home() -> Result<PathBuf, Box<dyn Error>> {
     if let Some(dir) = std::env::var_os("SHARKHOOK_HOME") {
         return Ok(dir.into());
     }
-    Ok(std::env::home_dir().ok_or("no home directory; set SHARKHOOK_HOME")?.join(".sharkhook"))
+    Ok(std::env::home_dir()
+        .ok_or("Your home folder was not found. Set SHARKHOOK_HOME to a folder to use")?
+        .join(".sharkhook"))
 }
 
 fn open_proxy(o: &Options) -> Result<Arc<Proxy>, Box<dyn Error>> {
@@ -190,7 +200,7 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
             let done = browser::download(&offer, home.clone(), progress).await;
             writeln!(io::stderr())?;
             done?;
-            let program = browser::find(&home).ok_or("the browser is missing after the download")?;
+            let program = browser::find(&home).ok_or("The download finished, but holds no browser. Try again")?;
             writeln!(out, "Ready: {}\nStart it with: sharkhook browser", program.display())?;
             Ok::<_, Box<dyn Error>>(())
         })?,
@@ -201,8 +211,13 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
             let _inside = runtime.enter();
             // Any free port: the browser is told which, and a window may be using the usual one.
             start(&proxy, o.listen.as_deref().or(Some("127.0.0.1:0")), o.forwards)?;
-            let addr = proxy.http_addr().ok_or("the browser needs the HTTP proxy; leave out --listen none")?;
-            writeln!(out, "{} uses the proxy on {addr}\nproject: {}", program.display(), proxy.store.dir.display())?;
+            let addr = proxy.http_addr().ok_or("The browser needs the proxy, so leave out --listen none")?;
+            writeln!(
+                out,
+                "{} is open and uses the proxy on {addr}.\nFlows are kept in {}",
+                program.display(),
+                proxy.store.dir.display()
+            )?;
             browser::run(&program, addr, &proxy.ca.key_hash(), &proxy.store.dir, &o.words[1..])?;
         }
         "android" if o.off => writeln!(out, "{}", android::Android::new(&home()?).off(o.serial.as_deref())?)?,
@@ -211,24 +226,24 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
             runtime.block_on(async {
                 start(&proxy, o.listen.as_deref(), o.forwards)?;
                 for l in proxy.listening.lock().unwrap().iter() {
-                    writeln!(out, "listening on {} ({})", l.addr, l.what())?;
+                    writeln!(out, "Listening on {} ({})", l.addr, l.what())?;
                     if !l.addr.ip().is_loopback() {
-                        writeln!(out, "warning: other machines can reach {} and use it", l.addr)?;
+                        writeln!(out, "  Careful: other devices on your network can use {} too", l.addr)?;
                     }
                 }
                 #[cfg(target_os = "linux")]
                 for l in proxy.listening.lock().unwrap().iter().filter(|l| l.kind == "Transparent") {
                     write!(out, "{}", transparent::redirect_help(l.addr))?;
                 }
-                writeln!(out, "certificate: {}", proxy.ca.path.display())?;
-                writeln!(out, "project: {}", proxy.store.dir.display())?;
+                writeln!(out, "Certificate your app must trust: {}", proxy.ca.path.display())?;
+                writeln!(out, "Flows are kept in {}", proxy.store.dir.display())?;
                 out.flush()?;
                 if word == "run" {
                     return std::future::pending::<Result<(), Box<dyn Error>>>().await;
                 }
                 // First, so that Ctrl-C during the change waits for it and then undoes it.
                 let stop = android::told_to_stop()?;
-                let at = proxy.http_addr().ok_or("android needs the HTTP proxy; leave out --listen none")?;
+                let at = proxy.http_addr().ok_or("The device needs the proxy, so leave out --listen none")?;
                 let android = Arc::new(android::Android::new(&home()?));
                 let put_back = android::PutBack(android.clone());
                 writeln!(out, "\n{}\n", android.start(o.serial.as_deref(), at, &proxy.ca.path)?)?;
@@ -243,11 +258,13 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
         "list" | "show" | "resend" | "pcap" => {
             let dir = o.project.clone().map_or_else(|| home().map(|h| h.join("project")), Ok)?;
             if !dir.join("index.tsv").exists() {
-                return Err(format!("nothing captured in {}", dir.display()).into());
+                return Err(format!("Nothing has been recorded in {} yet. Start with: sharkhook", dir.display()).into());
             }
             let proxy = open_proxy(&o)?;
             let store = &proxy.store;
-            let id = |w: &String| w.parse::<u64>().map_err(|_| format!("{w} is not a flow number"));
+            let id = |w: &String| {
+                w.parse::<u64>().map_err(|_| format!("{w} is not the number of a flow. See them with: sharkhook list"))
+            };
             if word == "list" {
                 for flow in store.flows().iter() {
                     let line = flow.summary();
@@ -256,15 +273,15 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
                     }
                 }
             } else if word == "pcap" {
-                let path = PathBuf::from(o.words.get(1).ok_or("pcap needs a file name")?);
+                let path = PathBuf::from(o.words.get(1).ok_or("Which file? For example: sharkhook pcap flows.pcap")?);
                 let mut ids = o.words[2..].iter().map(id).collect::<Result<Vec<_>, _>>()?;
                 if ids.is_empty() {
                     ids = store.flows().iter().map(|f| f.id).collect();
                 }
                 pcap::export(store, &ids, &path)?;
-                writeln!(out, "{} flows written to {}", ids.len(), path.display())?;
+                writeln!(out, "Saved {} flows in {}", ids.len(), path.display())?;
             } else {
-                let mut wanted = id(o.words.get(1).ok_or("which flow? see sharkhook list")?)?;
+                let mut wanted = id(o.words.get(1).ok_or("Which flow? See their numbers with: sharkhook list")?)?;
                 if word == "resend" {
                     let request = match &o.file {
                         Some(path) => std::fs::read(path)?,
@@ -272,17 +289,19 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
                     };
                     wanted = runtime.block_on(proxy.resend(wanted, request))?;
                 }
-                let flow = store.get(wanted).ok_or("no such flow")?;
+                let flow = store
+                    .get(wanted)
+                    .ok_or_else(|| format!("There is no flow {wanted}. See them with: sharkhook list"))?;
                 let chunks = store.chunks(wanted)?;
                 match o.raw.as_deref() {
                     Some(side @ ("client" | "server")) => out.write_all(&store::joined(&chunks, side == "client"))?,
-                    Some(_) => return Err("--raw takes client or server".into()),
+                    Some(_) => return Err("--raw needs client or server after it".into()),
                     None => {
                         writeln!(out, "{}", flow.summary())?;
                         if store.is_cut(wanted) {
                             writeln!(
                                 out,
-                                "(not all bytes were kept: the limits are 16 MiB a flow and 10 GiB a project)"
+                                "(Only the start was kept: SharkHook keeps 16 MiB of a flow and 10 GiB in a project)"
                             )?;
                         }
                         for part in decode::decode(&flow, &chunks) {
@@ -295,7 +314,7 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
             }
             out.flush()?;
         }
-        other => return Err(format!("unknown command {other}; see sharkhook --help").into()),
+        other => return Err(format!("There is no command {other}. See: sharkhook --help").into()),
     }
     Ok(())
 }

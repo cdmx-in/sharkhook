@@ -228,8 +228,9 @@ impl Table {
         let now = selected.and_then(|id| self.rows.iter().position(|&i| flows[i].id == id));
         let to = match now {
             Some(at) => (at as isize + by).clamp(0, last),
-            None if by > 0 => 0,
-            None => last,
+            // From outside the list: the first step down is the first flow, the first step up the last.
+            None if by > 0 => (by - 1).min(last),
+            None => (last + 1 + by).max(0),
         } as usize;
         let (top, height) = self.view;
         let y = to as f32 * ROW;
@@ -287,7 +288,7 @@ impl Table {
         let flows = store.flows();
         self.build(&flows);
         self.note_new(ui, &flows);
-        let columns = columns(ui.available_width() - 8.0, flows.last().map_or(0, |f| f.id));
+        let columns = columns(ui.available_width() - 8.0, flows.last().map_or(0, |f| f.id).max(flows.len() as u64));
         self.header(ui, &columns);
         if self.rows.is_empty() {
             let any = !flows.is_empty();
@@ -326,7 +327,8 @@ impl Table {
             self.newest = newest;
         }
         if !self.fresh.is_empty() {
-            ui.ctx().request_repaint();
+            // Enough for a fade. Without a graphics card, busy traffic would keep a processor busy too.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
 
