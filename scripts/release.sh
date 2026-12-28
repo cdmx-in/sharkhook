@@ -13,6 +13,6 @@ cargo build --release --locked --target x86_64-pc-windows-gnu
 mkdir -p dist
 cp -f "$target/release/sharkhook" dist/sharkhook-linux-x86_64
 cp -f "$target/x86_64-pc-windows-gnu/release/sharkhook.exe" dist/sharkhook-windows-x86_64.exe
-cp -f THIRD-PARTY-NOTICES.txt dist/
+cp -f LICENSE THIRD-PARTY-NOTICES.txt dist/
 (cd dist && sha256sum sharkhook-* THIRD-PARTY-NOTICES.txt > SHA256SUMS)
 ls -l dist

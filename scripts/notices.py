@@ -66,6 +66,7 @@ for name, licence, p in bare:
         add(found[0].read_text(errors="replace"), name)
 
 std = "The Rust standard library: MIT OR Apache-2.0, copyright The Rust Project contributors"
+add((ROOT / "LICENSE").read_text(), "SharkHook")
 add(apache, "the Rust standard library")
 add((ROOT / "assets" / "mingw-w64.txt").read_text(), "the mingw-w64 runtime (Windows program only)")
 for font, who in (("ui-OFL", "Atkinson Hyperlegible Next"), ("mono-OFL", "Atkinson Hyperlegible Mono"),
@@ -73,7 +74,8 @@ for font, who in (("ui-OFL", "Atkinson Hyperlegible Next"), ("mono-OFL", "Atkins
     add((ROOT / "assets" / "fonts" / f"{font}.txt").read_text(errors="replace"), who)
 
 out = [
-    "SharkHook contains the work of other people. Their licences and notices follow.",
+    "SharkHook is under the Apache License, Version 2.0.",
+    "It contains the work of other people. Their licences and notices follow.",
     "Where a library offers a choice of licences, any one of the texts below that names it applies.",
     "",
     "Libraries",
