@@ -15,8 +15,9 @@ use tokio::runtime::Handle;
 use crate::{
     browser::{self, Offer},
     decode::{self, Node, Part},
+    editor::{self, Editor},
     pcap,
-    proxy::{DEFAULT_LISTEN, Mode, Proxy, forward_spec},
+    proxy::{DEFAULT_LISTEN, Listening, Mode, Proxy, forward_spec},
     store::{Flow, joined},
     wire::Head,
 };
@@ -50,6 +51,7 @@ struct Gui {
     fix_length: bool,
     held_edit: String,
     held_for: u64,
+    editor: Editor,
     forward_kind: &'static str,
     forward_port: String,
     forward_target: String,
@@ -79,6 +81,7 @@ pub fn run(proxy: Arc<Proxy>, runtime: Handle, home: PathBuf, problem: Option<St
         fix_length: true,
         held_edit: String::new(),
         held_for: 0,
+        editor: Editor::default(),
         forward_kind: "tcp",
         forward_port: String::new(),
         forward_target: String::new(),
@@ -114,7 +117,7 @@ fn hide_own_console() {
     }
 }
 
-fn mono(text: impl Into<String>) -> RichText {
+pub fn mono(text: impl Into<String>) -> RichText {
     RichText::new(text).monospace()
 }
 
@@ -179,7 +182,7 @@ fn tree(ui: &mut egui::Ui, nodes: &[Node], depth: usize, field: &mut Option<Rang
     }
 }
 
-fn hex(ui: &mut egui::Ui, data: &[u8], field: Option<&Range<usize>>, jump: bool) {
+pub fn hex(ui: &mut egui::Ui, data: &[u8], field: Option<&Range<usize>>, jump: bool) {
     let font = FontId::monospace(12.0);
     let height = ui.fonts_mut(|f| f.row_height(&font));
     let mut area = egui::ScrollArea::both().id_salt("hex").auto_shrink(false);
@@ -345,19 +348,22 @@ impl Gui {
     }
 
     fn listeners(&mut self, ui: &mut egui::Ui) {
-        let listening: Vec<(SocketAddr, bool, String)> =
-            self.proxy.listening.lock().unwrap().iter().map(|l| (l.addr, l.udp, l.what.clone())).collect();
-        ui.horizontal_wrapped(|ui| {
-            for (addr, udp, what) in listening {
-                ui.label(mono(format!("{addr} {what}")));
-                if !addr.ip().is_loopback() {
-                    ui.colored_label(Color32::LIGHT_RED, "other machines can use this");
+        let row = |l: &Listening| (l.addr, l.udp, l.what.clone(), l.rules.clone());
+        let listening: Vec<_> = self.proxy.listening.lock().unwrap().iter().map(row).collect();
+        egui::ScrollArea::vertical().id_salt("listeners").max_height(130.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::Grid::new("listeners").show(ui, |ui| {
+                for (addr, udp, what, rules) in listening {
+                    if ui.small_button("stop").clicked() {
+                        self.proxy.stop(addr, udp);
+                    }
+                    ui.label(mono(format!("{addr} {what}")));
+                    editor::rules(ui, (addr, udp), &rules, udp);
+                    if !addr.ip().is_loopback() {
+                        ui.colored_label(Color32::LIGHT_RED, "other machines can use this");
+                    }
+                    ui.end_row();
                 }
-                if ui.small_button("stop").clicked() {
-                    self.proxy.stop(addr, udp);
-                }
-                ui.separator();
-            }
+            });
         });
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("kind").selected_text(self.forward_kind.to_uppercase()).show_ui(ui, |ui| {
@@ -611,7 +617,7 @@ impl eframe::App for Gui {
         egui::Panel::bottom("listeners").show(ui, |ui| self.listeners(ui));
         egui::Panel::left("flows").resizable(true).default_size(470.0).show(ui, |ui| self.flows(ui));
         egui::CentralPanel::default().show(ui, |ui| {
-            if !self.held(ui) {
+            if !self.held(ui) && !self.editor.show(ui, &self.proxy.messages) {
                 self.detail(ui);
             }
         });

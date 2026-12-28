@@ -7,8 +7,11 @@
 mod browser;
 mod ca;
 mod decode;
+mod editor;
 mod gui;
+mod intercept;
 mod pcap;
+mod proto;
 mod proxy;
 mod store;
 mod wire;

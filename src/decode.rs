@@ -76,7 +76,7 @@ pub fn decode(flow: &Flow, chunks: &[Chunk]) -> Vec<Part> {
         return parts;
     }
     let (mut parts, mut bodies, mut streams) = (Vec::new(), Vec::new(), BTreeMap::new());
-    let mut h2 = flow.note == "h2";
+    let mut h2 = flow.note.starts_with("h2");
     for (title, side) in [("Client -> server", "request"), ("Server -> client", "response")] {
         let data = joined(chunks, side == "request");
         h2 |= data.starts_with(H2_PREFACE); // Only the client sends it.
@@ -114,7 +114,7 @@ pub fn shown(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn text(data: &[u8]) -> Option<&str> {
+pub fn text(data: &[u8]) -> Option<&str> {
     std::str::from_utf8(data).ok().filter(|s| s.chars().all(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n')))
 }
 
@@ -359,7 +359,7 @@ fn form(data: &[u8]) -> Vec<Node> {
         .collect()
 }
 
-fn varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+pub fn varint(data: &[u8], pos: &mut usize) -> Option<u64> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {
         let b = *data.get(*pos)?;
