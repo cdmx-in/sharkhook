@@ -118,6 +118,15 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
     b.create(dir)
 }
 
+/// Options for a file only this user can read, even in a directory others can open.
+pub fn private_file() -> fs::OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut o = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Store> {
         private_dir(dir)?;
@@ -138,7 +147,7 @@ impl Store {
     pub fn new_flow(&self) -> io::Result<(u64, Rec, Rec)> {
         loop {
             let id = self.next.fetch_add(1, Ordering::SeqCst);
-            match fs::File::create_new(self.path(id, "cap")) {
+            match private_file().write(true).create_new(true).open(self.path(id, "cap")) {
                 Ok(file) => {
                     let capture =
                         Arc::new(Mutex::new(Capture { file, room: MAX_KEPT, cut_mark: Some(self.path(id, "cut")) }));
@@ -161,7 +170,7 @@ impl Store {
             flow.id, flow.kind, flow.host, flow.port, flow.method, flow.path, flow.status, flow.note
         );
         let mut flows = self.flows.lock().unwrap();
-        let saved = fs::OpenOptions::new()
+        let saved = private_file()
             .create(true)
             .append(true)
             .open(self.dir.join("index.tsv"))

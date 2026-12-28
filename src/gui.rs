@@ -277,8 +277,11 @@ impl Gui {
                 ui.label("Not needed for the test browser. For other apps, trust this file.");
                 #[cfg(windows)]
                 if ui.button("Trust it for my Windows account").clicked() {
+                    // By full path: a bare name is looked up next to this program first, often in Downloads.
+                    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+                    let certutil = PathBuf::from(windows).join(r"System32\certutil.exe");
                     let asked =
-                        Command::new("certutil").args(["-user", "-addstore", "Root"]).arg(&self.proxy.ca.path).spawn();
+                        Command::new(certutil).args(["-user", "-addstore", "Root"]).arg(&self.proxy.ca.path).spawn();
                     self.say(match asked {
                         Ok(_) => "Windows will ask you to confirm.".to_string(),
                         Err(e) => format!("certutil failed: {e}"),

@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use crate::store::{Chunk, Flow, Store};
+use crate::store::{Chunk, Flow, Store, private_file};
 
 const TCP: u8 = 6;
 const UDP: u8 = 17;
@@ -98,11 +98,7 @@ pub fn export(store: &Store, ids: &[u64], path: &Path) -> io::Result<()> {
             flows.push((flow, store.chunks(id)?));
         }
     }
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    let mut out = io::BufWriter::new(open.open(path)?);
+    let mut out = io::BufWriter::new(private_file().write(true).create(true).truncate(true).open(path)?);
     write(&mut out, &flows)?;
     out.flush()
 }

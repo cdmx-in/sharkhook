@@ -173,6 +173,13 @@ async fn http_bytes_are_kept_across_keep_alive_chunks_and_continue() {
     assert!(ok && list.contains("/a?x=1") && list.contains("POST") && list.lines().count() == 3, "{list}");
     let (_, raw) = cli(&w, &["show", "1", "--raw", "client"]);
     assert_eq!(raw.as_bytes(), head);
+
+    // Captures hold secrets, and --project may be a directory others can read.
+    #[cfg(unix)]
+    for name in ["project/1.cap", "project/index.tsv", "home/ca.key"] {
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(w.dir.join(name)).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
