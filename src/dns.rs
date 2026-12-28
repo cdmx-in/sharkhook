@@ -42,6 +42,11 @@ pub fn plain(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// The address of a DNS server: `1.1.1.1` or `1.1.1.1:53`.
+pub fn resolver(s: &str) -> Option<SocketAddr> {
+    s.parse().ok().or_else(|| Some((s.parse::<IpAddr>().ok()?, 53).into()))
+}
+
 impl Names {
     fn is_ours(&self, name: &str) -> bool {
         self.ours.iter().any(|n| match n.strip_prefix('*') {
@@ -159,8 +164,12 @@ impl Proxy {
     /// Where to connect for `t`: the address the client chose, one the user gave, or a lookup.
     pub async fn resolve(&self, t: &Target) -> io::Result<Vec<SocketAddr>> {
         let name = plain(&t.host);
-        let known = t.ip.or_else(|| name.parse().ok()).or_else(|| self.names.fixed.get(&name).copied());
-        let found: Vec<SocketAddr> = match (known, self.names.upstream) {
+        let (fixed, upstream) = {
+            let names = self.names.lock().unwrap();
+            (names.fixed.get(&name).copied(), names.upstream)
+        };
+        let known = t.ip.or_else(|| name.parse().ok()).or(fixed);
+        let found: Vec<SocketAddr> = match (known, upstream) {
             (Some(ip), _) => vec![(ip, t.port).into()],
             (None, Some(upstream)) if name != "localhost" => {
                 let (v4, v6) = tokio::join!(self.look_up(upstream, &name, A), self.look_up(upstream, &name, AAAA));
@@ -232,12 +241,16 @@ impl Proxy {
         if query[2] & 0xf8 != 0 {
             return None;
         }
-        let answer = if self.names.is_ours(&q.name) {
+        let (ours, upstream) = {
+            let names = self.names.lock().unwrap();
+            (names.is_ours(&q.name), names.upstream)
+        };
+        let answer = if ours {
             // Other types get an empty answer. A real HTTPS record would send the client to HTTP/3 or hide its SNI.
             let fits = q.class == 1 && q.kind == if us.is_ipv4() { A } else { AAAA };
             respond(query, &q, false, 0, fits.then_some(us))
         } else {
-            match self.names.upstream {
+            match upstream {
                 Some(upstream) => self.ask(upstream, query, tcp).await.ok(),
                 None => None,
             }

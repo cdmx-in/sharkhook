@@ -21,7 +21,7 @@ pub fn spec(spec: &str) -> io::Result<(String, Target)> {
     let (listen, target) = spec.split_once('=').unwrap_or((spec, ""));
     let (host, port) = if target.is_empty() { (String::new(), 0) } else { authority(target, 0)? };
     if port == 0 && !target.is_empty() {
-        return Err(bad("the target needs a port"));
+        return Err(bad("the server needs a port too, like game.example.com:7000"));
     }
     let host = if host == "*" { String::new() } else { host };
     Ok((listen_addr(listen), Target { host, port, tls: false, ip: None }))

@@ -1,0 +1,885 @@
+//! The window: flows on the left, one of them on the right, listeners below. The look is in `theme` and `widgets`.
+
+mod detail;
+mod dialogs;
+mod held;
+mod listeners;
+mod table;
+mod theme;
+mod widgets;
+
+use std::{
+    io,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use eframe::egui::{
+    self, Align, Context, Id, Key, Layout, Margin, Modifiers, RichText, Stroke, ThemePreference, Ui, UserAttentionType,
+    ViewportCommand, vec2,
+};
+use tokio::runtime::Handle;
+
+use crate::{
+    android::Android,
+    browser::{self, Offer},
+    pcap,
+    proxy::{DEFAULT_LISTEN, Mode, Proxy},
+    store::{ON_CHANGE, changed},
+};
+use detail::{Detail, Start, Tab};
+use dialogs::{Dialog, Form};
+use held::Held;
+use table::{Picked, Table, thousands};
+use theme::{colors, icon, strong};
+use widgets::{Look, Notices, Tone, button, choice, field, grip, item, menu, switch};
+
+/// From this width on, flows and details are side by side.
+const BOTH: f32 = 1000.0;
+/// From this width on, the toolbar has words.
+const WORDS: f32 = 1240.0;
+
+/// What every part of the window needs.
+struct App {
+    proxy: Arc<Proxy>,
+    runtime: Handle,
+    home: PathBuf,
+    notices: Notices,
+    /// A flow to show as soon as possible, such as the answer to a resent request.
+    open_flow: Arc<Mutex<Option<u64>>>,
+    /// A browser that can be downloaded, for the dialog to offer.
+    offer: Arc<Mutex<Option<Offer>>>,
+    android: Arc<Android>,
+    android_text: Arc<Mutex<String>>,
+}
+
+struct Gui {
+    app: App,
+    table: Table,
+    detail: Detail,
+    held: Held,
+    selected: Option<u64>,
+    /// In a narrow window: whether the details cover the list.
+    inside: bool,
+    show_held: bool,
+    held_before: (usize, u64),
+    /// Decided by the height of the window until the user does.
+    listeners_open: Option<bool>,
+    /// Set by dragging; until then there is room for every listener.
+    listeners_height: Option<f32>,
+    /// How much of the width the list has.
+    split: f32,
+    dialog: Option<Dialog>,
+    android_serial: String,
+    /// The user was told that a device could not be put back, and closes the window anyway.
+    close_anyway: bool,
+    typing: bool,
+}
+
+pub fn run(
+    proxy: Arc<Proxy>,
+    android: Arc<Android>,
+    runtime: Handle,
+    home: PathBuf,
+    problem: Option<String>,
+) -> Result<(), eframe::Error> {
+    #[cfg(windows)]
+    hide_own_console();
+    let app = App {
+        proxy,
+        runtime,
+        home,
+        notices: Notices::default(),
+        open_flow: Arc::default(),
+        offer: Arc::default(),
+        android,
+        android_text: Arc::default(),
+    };
+    if let Some(problem) = problem {
+        app.notices.say("start", Tone::Bad, problem);
+    }
+    let gui = Gui::new(app);
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([600.0, 400.0])
+        .with_icon(theme::window_icon());
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native(
+        "SharkHook",
+        options,
+        Box::new(move |cc| {
+            theme::install(&cc.egui_ctx);
+            cc.egui_ctx.set_theme(gui.app.saved_theme());
+            // Traffic arrives on other threads. At most this often, however much there is.
+            let ctx = cc.egui_ctx.clone();
+            let _ = ON_CHANGE.set(Box::new(move || ctx.request_repaint_after(Duration::from_millis(60))));
+            Ok(Box::new(gui))
+        }),
+    )
+}
+
+/// A double-clicked Windows program gets its own console window; close it.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn hide_own_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut ids = [0u32; 2];
+    // SAFETY: the buffer holds the two entries we ask for. One attached process means the
+    // console was made for us, not inherited from a terminal.
+    unsafe {
+        if GetConsoleProcessList(ids.as_mut_ptr(), 2) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
+const THEMES: [(ThemePreference, &str, &str, &str); 3] = [
+    (ThemePreference::System, "system", icon::SYSTEM, "Same as the system"),
+    (ThemePreference::Light, "light", icon::SUN, "Chart paper (light)"),
+    (ThemePreference::Dark, "dark", icon::MOON, "Night watch (dark)"),
+];
+
+impl App {
+    fn saved_theme(&self) -> ThemePreference {
+        let saved = std::fs::read_to_string(self.home.join("theme")).unwrap_or_default();
+        THEMES.iter().find(|t| t.1 == saved.trim()).map_or(ThemePreference::System, |t| t.0)
+    }
+
+    fn themes(&self, ui: &mut Ui) {
+        let now = ui.ctx().options(|o| o.theme_preference);
+        for (theme, name, icon, title) in THEMES {
+            if item(ui, now == theme, icon, title).clicked() {
+                ui.ctx().set_theme(theme);
+                if let Err(e) = std::fs::write(self.home.join("theme"), name) {
+                    self.notices.say("theme", Tone::Bad, format!("The choice could not be saved for next time: {e}"));
+                }
+            }
+        }
+    }
+
+    fn start_proxy(&self) {
+        let _inside = self.runtime.enter();
+        // Any free port when the usual one is taken.
+        let started =
+            self.proxy.listen(DEFAULT_LISTEN, Mode::Http).or_else(|_| self.proxy.listen("127.0.0.1:0", Mode::Http));
+        match started {
+            Ok(addr) => self.notices.say("listen", Tone::Good, format!("The proxy is listening on {addr}.")),
+            Err(e) => self.notices.say("listen", Tone::Bad, format!("The proxy could not start: {e}.")),
+        }
+    }
+
+    /// Starts the test browser, or finds out what can be downloaded when there is none.
+    fn open_browser(&self, addr: SocketAddr) {
+        let notices = self.notices.clone();
+        if let Some(program) = browser::find(&self.home) {
+            notices.say("browser", Tone::Good, "The browser is starting. What it loads appears in the list.");
+            let proxy = self.proxy.clone();
+            // Not a runtime task: closing the window must not wait for the browser.
+            std::thread::spawn(move || {
+                if let Err(e) = browser::run(&program, addr, &proxy.ca.key_hash(), &proxy.store.dir, &[]) {
+                    notices.say("browser", Tone::Bad, e.to_string());
+                }
+            });
+            return;
+        }
+        notices.say("browser", Tone::Busy, format!("{} Looking for one to download.", browser::NONE_FOUND));
+        let offer = self.offer.clone();
+        self.runtime.spawn(async move {
+            match browser::lookup().await {
+                Ok(found) => {
+                    *offer.lock().unwrap() = Some(found);
+                    notices.clear("browser");
+                    changed();
+                }
+                Err(e) => {
+                    let text = format!(
+                        "{} The download is not available either ({e}). Please install one of them.",
+                        browser::NONE_FOUND
+                    );
+                    notices.say("browser", Tone::Bad, text);
+                }
+            }
+        });
+    }
+
+    fn download(&self, offer: Offer) {
+        let (home, notices, size) = (self.home.clone(), self.notices.clone(), offer.size / 1_000_000);
+        notices.say("browser", Tone::Busy, "Starting the download.");
+        self.runtime.spawn(async move {
+            let progress =
+                |mb| notices.say("browser", Tone::Busy, format!("Downloading the browser: {mb} of {size} MB"));
+            match browser::download(&offer, home, progress).await {
+                Ok(()) => notices.say("browser", Tone::Good, "The browser is ready. Press \"Open test browser\"."),
+                Err(e) => notices.say("browser", Tone::Bad, format!("The browser could not be downloaded: {e}")),
+            }
+        });
+    }
+
+    fn export(&self) {
+        let path = self.proxy.store.dir.join("all.pcap");
+        let ids: Vec<u64> = self.proxy.store.flows().iter().map(|f| f.id).collect();
+        if ids.is_empty() {
+            self.notices.say("export", Tone::Info, "There is nothing to export yet.");
+            return;
+        }
+        self.notices.say("export", Tone::Busy, format!("Writing {} flows to a file.", thousands(ids.len())));
+        let (proxy, notices) = (self.proxy.clone(), self.notices.clone());
+        std::thread::spawn(move || match pcap::export(&proxy.store, &ids, &path) {
+            Ok(()) => {
+                let text = "Saved for Wireshark as all.pcap in the project folder. It holds decrypted traffic, so share it with care.";
+                notices.saved("export", text, path);
+            }
+            Err(e) => notices.say("export", Tone::Bad, format!("The export failed: {e}")),
+        });
+    }
+
+    /// Runs adb away from the window and keeps what it said.
+    fn adb(&self, job: impl FnOnce(&Android) -> io::Result<String> + Send + 'static) {
+        let (android, text) = (self.android.clone(), self.android_text.clone());
+        *text.lock().unwrap() = "Working on it.".into();
+        std::thread::spawn(move || {
+            let said = job(&android).unwrap_or_else(|e| e.to_string());
+            *text.lock().unwrap() = said;
+            changed();
+        });
+    }
+}
+
+impl Gui {
+    fn new(app: App) -> Gui {
+        Gui {
+            app,
+            table: Table::default(),
+            detail: Detail::default(),
+            held: Held::default(),
+            selected: None,
+            inside: false,
+            show_held: false,
+            held_before: (0, 0),
+            listeners_open: None,
+            listeners_height: None,
+            split: 0.48,
+            dialog: None,
+            android_serial: String::new(),
+            close_anyway: false,
+            typing: false,
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let width = ui.available_width();
+        let (words, narrow) = (width >= WORDS - 24.0, width < BOTH - 24.0);
+        let c = colors(ui);
+        let (waiting, newest) = self.held_before;
+        let mut on = false;
+        ui.horizontal(|ui| {
+            let (mark, _) = ui.allocate_exact_size(vec2(26.0, 32.0), egui::Sense::hover());
+            theme::paint_hook(ui.painter(), mark.center(), 24.0, c.accent);
+            if width > 760.0 {
+                ui.label(strong("SharkHook").size(16.0));
+                ui.add_space(6.0);
+            }
+            match self.app.proxy.http_addr() {
+                Some(addr) => {
+                    let tip = "The proxy is listening here. Click to copy the address.";
+                    if choice(ui, true, icon::TCP, &addr.to_string()).on_hover_text(tip).clicked() {
+                        ui.ctx().copy_text(addr.to_string());
+                        self.app.notices.say("copy", Tone::Good, format!("Copied {addr}."));
+                    }
+                    let text = if width < 700.0 {
+                        ""
+                    } else if narrow {
+                        "Browser"
+                    } else {
+                        "Open test browser"
+                    };
+                    let tip = "A separate browser that already uses this proxy and trusts its certificate";
+                    if button(ui, Look::Primary, icon::BROWSER, text).on_hover_text(tip).clicked() {
+                        self.app.open_browser(addr);
+                    }
+                }
+                None => {
+                    ui.label(RichText::new(format!("{}  No proxy", icon::BAD)).color(c.bad))
+                        .on_hover_text("Apps and the test browser cannot reach SharkHook until it runs.");
+                    if button(ui, Look::Primary, icon::START, "Start proxy").clicked() {
+                        self.app.start_proxy();
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            on = self.hold(ui, if narrow { "Hold" } else { "Hold requests" });
+            if on && words {
+                self.hold_filter(ui, 200.0);
+            }
+            if waiting > 0 && held::sign(ui, waiting, newest).clicked() {
+                (self.show_held, self.inside) = (true, true);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if narrow {
+                    let more = button(ui, Look::Plain, icon::MENU, "").on_hover_text("More");
+                    menu(&more, 230.0, |ui| {
+                        self.tools(ui, |ui, icon, text, _| item(ui, false, icon, text).clicked());
+                        ui.separator();
+                        self.app.themes(ui);
+                    });
+                    return;
+                }
+                let theme = ui.ctx().options(|o| o.theme_preference);
+                let now = THEMES.iter().find(|t| t.0 == theme).map_or(icon::SYSTEM, |t| t.2);
+                let look = button(ui, Look::Quiet, now, "").on_hover_text("Light or dark");
+                menu(&look, 220.0, |ui| self.app.themes(ui));
+                self.tools(ui, |ui, icon, text, tip| {
+                    // Holding takes some of their room.
+                    let named = words && icon != icon::HELP && (!on || width > 1420.0);
+                    button(ui, Look::Quiet, icon, if named { text } else { "" }).on_hover_text(tip).clicked()
+                });
+            });
+        });
+        if on && !words {
+            self.hold_filter(ui, width);
+        }
+    }
+
+    /// The tools at the right, as buttons or in a menu.
+    fn tools(&mut self, ui: &mut Ui, mut add: impl FnMut(&mut Ui, &str, &str, &str) -> bool) {
+        if add(ui, icon::HELP, "Keys and help", "Keys and help (F1)") {
+            self.dialog = Some(Dialog::Help);
+        }
+        if add(ui, icon::EXPORT, "Export", "Save all flows as a .pcap file for Wireshark") {
+            self.app.export();
+        }
+        if add(ui, icon::CERTIFICATE, "Certificate", "The certificate other apps have to trust") {
+            self.dialog = Some(Dialog::Certificate);
+        }
+        if add(ui, icon::ANDROID, "Android", "Capture a phone or tablet over USB") {
+            self.dialog = Some(Dialog::Android);
+        }
+    }
+
+    fn hold(&mut self, ui: &mut Ui, text: &str) -> bool {
+        let hold = colors(ui).hold;
+        let mut i = self.app.proxy.intercept.lock().unwrap();
+        let hint =
+            "Web requests wait here until you forward, edit or drop them. Switching this off sends on all that wait.";
+        if switch(ui, &mut i.on, hold, text).on_hover_text(hint).changed() && !i.on {
+            for held in i.held.drain(..) {
+                let _ = held.reply.send(Some(held.request));
+            }
+        }
+        i.on
+    }
+
+    fn hold_filter(&mut self, ui: &mut Ui, width: f32) {
+        let mut i = self.app.proxy.intercept.lock().unwrap();
+        let filter = field(&mut i.filter, icon::FILTER, "Only addresses with").desired_width(width);
+        ui.add(filter).on_hover_text("Requests to other addresses are not held. Leave it empty to hold all.");
+    }
+
+    fn status(&mut self, ui: &mut Ui, open: bool) {
+        ui.horizontal(|ui| {
+            let c = colors(ui);
+            let (n, holding) = {
+                let all = self.app.proxy.listening.lock().unwrap();
+                let holds = |l: &crate::proxy::Listening| l.rules.borrow().from_client || l.rules.borrow().from_server;
+                (all.len(), all.iter().filter(|l| holds(l)).count())
+            };
+            let caret = if open { icon::DOWN } else { icon::UP };
+            let text = format!("{caret}  {n} listener{}", if n == 1 { "" } else { "s" });
+            let toggle = egui::Label::new(RichText::new(text).size(13.0)).sense(egui::Sense::click());
+            let tip = if open { "Hide the listeners" } else { "Show the listeners" };
+            if ui.add(toggle).on_hover_text(tip).clicked() {
+                self.listeners_open = Some(!open);
+            }
+            if holding > 0 {
+                ui.label(RichText::new(format!("{}  {holding} holding messages", icon::HOLD)).size(13.0).color(c.hold));
+            }
+            let all = self.app.proxy.store.flows().len();
+            let flows = match self.table.is_filtered() {
+                true => format!("{} of {} flows", thousands(self.table.shown()), thousands(all)),
+                false => format!("{} flow{}", thousands(all), if all == 1 { "" } else { "s" }),
+            };
+            ui.add_space(8.0);
+            ui.label(RichText::new(flows).size(13.0).color(c.soft));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.available_width() > 200.0 {
+                    let dir = self.app.proxy.store.dir.display().to_string();
+                    let text = RichText::new(format!("Kept in {dir}")).size(13.0).color(c.soft);
+                    let label = egui::Label::new(text).truncate().sense(egui::Sense::click());
+                    if ui.add(label).on_hover_text("Copy this path. The folder holds passwords and cookies.").clicked()
+                    {
+                        ui.ctx().copy_text(dir);
+                        self.app.notices.say("copy", Tone::Good, "Copied the path of the project folder.");
+                    }
+                }
+            });
+        });
+    }
+
+    fn select(&mut self, id: u64) {
+        if self.selected != Some(id) {
+            self.detail.open();
+        }
+        self.selected = Some(id);
+        self.show_held = false;
+    }
+
+    fn list(&mut self, ui: &mut Ui) {
+        match self.table.show(ui, &self.app.proxy.store, self.selected) {
+            Some(Picked::Open(id)) => {
+                self.select(id);
+                self.inside = true;
+            }
+            Some(Picked::Resend(id)) => {
+                self.select(id);
+                (self.inside, self.detail.tab) = (true, Tab::Resend);
+            }
+            Some(Picked::Copy(text)) => {
+                ui.ctx().copy_text(text);
+                self.app.notices.say("copy", Tone::Good, "Copied the address.");
+            }
+            None => {}
+        }
+    }
+
+    fn details(&mut self, ui: &mut Ui, alone: bool) {
+        let back = if self.show_held && self.held_before.0 > 0 {
+            self.held.show(ui, &self.app, alone)
+        } else if let Some(id) = self.selected {
+            self.detail.show(ui, &self.app, id, alone)
+        } else {
+            match detail::welcome(ui, &self.app) {
+                Some(Start::Browser) => match self.app.proxy.http_addr() {
+                    Some(addr) => self.app.open_browser(addr),
+                    None => self.app.notices.say(
+                        "browser",
+                        Tone::Bad,
+                        "The proxy is not running. Press \"Start proxy\" first.",
+                    ),
+                },
+                Some(Start::Certificate) => self.dialog = Some(Dialog::Certificate),
+                Some(Start::Listener) => self.dialog = Some(Dialog::Listener(Form::default())),
+                None => {}
+            }
+            false
+        };
+        if back {
+            self.inside = false;
+        }
+    }
+
+    fn keys(&mut self, ctx: &Context, narrow: bool) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+            self.dialog = Some(Dialog::Help);
+        }
+        if self.dialog.is_some() || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        let search = Id::new("search");
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            self.inside = false;
+            ctx.memory_mut(|m| m.request_focus(search));
+        }
+        // Down leads from the search to what it found.
+        let down = ctx.memory(|m| m.has_focus(search)) && ctx.input(|i| i.key_pressed(Key::ArrowDown));
+        if down {
+            ctx.memory_mut(|m| m.surrender_focus(search));
+        } else if self.typing || ctx.text_edit_focused() {
+            // Esc in a text field only leaves the field.
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if narrow && self.inside {
+                self.inside = false;
+            } else {
+                self.table.reset();
+            }
+        }
+        if ctx.input(|i| i.key_pressed(Key::Enter)) && self.selected.is_some() {
+            self.inside = true;
+        }
+        if let Some(id) = self.table.keys(ctx, &self.app.proxy.store, self.selected) {
+            self.select(id);
+        }
+    }
+
+    /// Shows what is held as soon as something is, and calls the user back from other windows.
+    fn notice_held(&mut self, ctx: &Context, narrow: bool) {
+        let now = held::count(&self.app);
+        let before = std::mem::replace(&mut self.held_before, now);
+        if now.0 > 0 && before.0 == 0 && !(narrow && self.inside) {
+            (self.show_held, self.inside) = (true, true);
+        }
+        if now.0 == 0 && before.0 > 0 && self.show_held {
+            self.show_held = false;
+            self.inside = self.inside && self.selected.is_some();
+        }
+        if now.0 > before.0 && !ctx.input(|i| i.focused) {
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
+        }
+    }
+
+    /// Closing the window ends the proxy, so the devices go first.
+    fn before_closing(&mut self, ctx: &Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.close_anyway
+            && self.app.android.serials().is_none_or(|s| !s.is_empty())
+            && let Err(e) = self.app.android.stop()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            *self.app.android_text.lock().unwrap() = format!("{e}\n\nClose the window again to leave it like this.");
+            self.dialog = Some(Dialog::Android);
+            self.close_anyway = true;
+        }
+    }
+}
+
+impl eframe::App for Gui {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl Gui {
+    fn draw(&mut self, ui: &mut Ui) {
+        let ctx = &ui.ctx().clone();
+        let size = ctx.content_rect().size();
+        let narrow = size.x < BOTH;
+        let opened = self.app.open_flow.lock().unwrap().take();
+        if let Some(id) = opened {
+            self.select(id);
+            (self.detail.tab, self.inside) = (Tab::Decoded, true);
+        }
+        if let Some(offer) = self.app.offer.lock().unwrap().take() {
+            self.dialog = Some(Dialog::Browser(offer));
+        }
+        self.before_closing(ctx);
+        self.notice_held(ctx, narrow);
+        self.keys(ctx, narrow);
+
+        let c = colors(ui);
+        let bar = egui::Frame::new().fill(c.bg);
+        let top = bar.inner_margin(Margin::symmetric(12, 8));
+        let top = egui::Panel::top("toolbar").frame(top).show_separator_line(false).show(ui, |ui| self.toolbar(ui));
+        // Orange while something can be held.
+        let holds = |l: &crate::proxy::Listening| l.rules.borrow().from_client || l.rules.borrow().from_server;
+        let holding =
+            self.app.proxy.intercept.lock().unwrap().on || self.app.proxy.listening.lock().unwrap().iter().any(holds);
+        let t = ctx.animate_bool_with_time(Id::new("holding"), holding, 0.24);
+        let edge = top.response.rect;
+        let line = Stroke::new(1.0 + t, c.line.lerp_to_gamma(c.hold, t));
+        ui.painter().hline(edge.x_range(), edge.bottom(), line);
+
+        // In a low window the list needs the room more.
+        let mut open = self.listeners_open.unwrap_or(size.y >= 640.0);
+        let status = bar.inner_margin(Margin::symmetric(14, 5));
+        egui::Panel::bottom("status").frame(status).show(ui, |ui| self.status(ui, open));
+
+        let listeners =
+            egui::Frame::new().fill(c.panel).inner_margin(Margin { left: 14, right: 14, top: 8, bottom: 0 });
+        let most = (size.y * 0.45).max(110.0);
+        let count = self.app.proxy.listening.lock().unwrap().len().max(1) as f32;
+        let height = self.listeners_height.unwrap_or(92.0 + 38.0 * count).clamp(100.0, most);
+        let shown = egui::Panel::bottom("listeners").frame(listeners).exact_size(height).show_collapsible(
+            ui,
+            &mut open,
+            |ui| listeners::show(ui, &self.app),
+        );
+        let below = 32.0 + shown.as_ref().map_or(0.0, |s| s.response.rect.height());
+        let edge = shown.as_ref().map(|s| s.response.rect);
+        if let Some((add, android)) = shown.map(|s| s.inner) {
+            if add {
+                self.dialog = Some(Dialog::Listener(Form::default()));
+            }
+            if android {
+                self.dialog = Some(Dialog::Android);
+            }
+        }
+
+        let pane = egui::Frame::new().fill(c.panel).inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 8 });
+        let mut between = None;
+        if !narrow {
+            let width = (size.x * self.split).clamp(380.0, size.x - 420.0);
+            let list = egui::Panel::left("flows").frame(pane).resizable(false).exact_size(width);
+            between = Some(list.show(ui, |ui| self.list(ui)).response.rect);
+        }
+        egui::CentralPanel::default().frame(pane).show(ui, |ui| {
+            if narrow && !self.inside {
+                self.list(ui);
+            } else {
+                self.details(ui, narrow);
+            }
+        });
+        if let Some(rect) = between
+            && let Some(to) = grip(ui, "between list and details", rect.with_min_x(rect.right() - 1.0))
+        {
+            self.split = (to.x / size.x).clamp(0.2, 0.8);
+        }
+        if let Some(rect) = edge
+            && let Some(to) = grip(ui, "above listeners", rect.with_max_y(rect.top() + 1.0))
+        {
+            self.listeners_height = Some(rect.bottom() - to.y);
+        }
+
+        if let Some(mut open) = self.dialog.take() {
+            let done = dialogs::show(ctx, &self.app, &mut open, &mut self.android_serial, &mut self.close_anyway);
+            if !done {
+                self.dialog = Some(open);
+            }
+        }
+        self.app.notices.show(ctx, below);
+        self.typing = ctx.text_edit_focused();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ca::Ca,
+        intercept::{Framing, Gate, RULES, Rules, Switch},
+        proxy::Held as HeldRequest,
+        store::{Flow, Store},
+    };
+    use eframe::egui::{FontFamily, RawInput, Rect, Shape, epaint::ClippedShape, pos2};
+
+    struct Rig {
+        gui: Gui,
+        ctx: Context,
+        size: egui::Vec2,
+        time: f64,
+        typed: String,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.gui.app.home);
+        }
+    }
+
+    impl Rig {
+        fn new(name: &str, size: egui::Vec2) -> Rig {
+            let home = std::env::temp_dir().join(format!("sharkhook-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            let proxy =
+                Proxy::new(Store::open(&home.join("project")).unwrap(), Ca::load_or_create(&home).unwrap(), true);
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+            let app = App {
+                proxy: Arc::new(proxy),
+                runtime: runtime.handle().clone(),
+                home: home.clone(),
+                notices: Notices::default(),
+                open_flow: Arc::default(),
+                offer: Arc::default(),
+                android: Arc::new(Android::new(&home)),
+                android_text: Arc::default(),
+            };
+            let ctx = Context::default();
+            theme::install(&ctx);
+            Rig { gui: Gui::new(app), ctx, size, time: 1.0, typed: String::new(), _runtime: runtime }
+        }
+
+        fn flow(&self, flow: Flow, up: &[u8], down: &[u8]) -> u64 {
+            let store = &self.gui.app.proxy.store;
+            let (id, client, server) = store.new_flow().unwrap();
+            client.write(up).unwrap();
+            server.write(down).unwrap();
+            store.add(Flow { id, ..flow });
+            id
+        }
+
+        /// Draws until everything has settled. Returns the last frame, and how long the window would then sleep.
+        fn settle(&mut self) -> (Vec<ClippedShape>, Duration) {
+            let mut last = None;
+            for _ in 0..60 {
+                self.time += 0.05;
+                let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), self.size));
+                let events = match std::mem::take(&mut self.typed) {
+                    text if text.is_empty() => Vec::new(),
+                    text => vec![egui::Event::Text(text)],
+                };
+                let input =
+                    RawInput { events, screen_rect, time: Some(self.time), focused: true, ..RawInput::default() };
+                let mut output = self.ctx.run_ui(input, |ui| self.gui.draw(ui));
+                output.textures_delta.clear();
+                last = Some(output);
+            }
+            let last = last.unwrap();
+            let sleep = last.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (last.shapes, sleep)
+        }
+
+        /// Looks for text that is cut, off the screen or on top of other text.
+        fn check(&mut self, what: &str, wrong: &mut Vec<String>) {
+            let (shapes, sleep) = self.settle();
+            let at = format!("{what} at {}x{}", self.size.x, self.size.y);
+            if sleep < Duration::from_secs(1) && !self.ctx.text_edit_focused() {
+                wrong.push(format!("{at}: still drawing after 3 seconds, every {sleep:?}"));
+            }
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), self.size);
+            let mut texts: Vec<(Rect, String)> = Vec::new();
+            let mut all = Vec::new();
+            let mut shaded = false;
+            for shape in shapes {
+                flatten(shape.shape, shape.clip_rect, &mut all);
+            }
+            for (shape, clip) in all {
+                match shape {
+                    // The shade behind a dialog: what is under it does not count.
+                    Shape::Rect(r) if r.rect.contains_rect(screen) && r.fill.a() < 255 => {
+                        texts.clear();
+                        shaded = true;
+                    }
+                    // With this much room no dialog has to scroll.
+                    Shape::Rect(r) if what == "dialog" && self.size.y >= 700.0 && shaded => {
+                        let seen = r.visual_bounding_rect().intersect(clip);
+                        if seen.is_positive() && seen.height() < r.rect.height() - 1.0 {
+                            wrong.push(format!("{at}: a box is cut: {:?} in {clip:?}", r.rect));
+                        }
+                    }
+                    Shape::Text(t) => {
+                        let text = t.galley.text().to_string();
+                        let rect = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                        let clip = clip.intersect(screen);
+                        let seen = rect.intersect(clip);
+                        if text.trim().is_empty() || !seen.is_positive() || seen.height() < 3.0 {
+                            continue;
+                        }
+                        // Traffic scrolls sideways; our own words must fit.
+                        let mono =
+                            t.galley.job.sections.iter().any(|s| s.format.font_id.family == FontFamily::Monospace);
+                        if !mono && (rect.left() < clip.left() - 1.0 || rect.right() > clip.right() + 1.0) {
+                            wrong.push(format!("{at}: cut: {text:?} {rect:?} in {clip:?}"));
+                        }
+                        // Digits on the chart behind are meant to be covered.
+                        let chart = text.len() <= 3 && t.galley.job.sections[0].format.font_id.size == 11.0;
+                        if !chart {
+                            texts.push((seen, text));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (i, (a, first)) in texts.iter().enumerate() {
+                for (b, second) in &texts[i + 1..] {
+                    let both = a.shrink(1.0).intersect(b.shrink(1.0));
+                    if both.is_positive() {
+                        wrong.push(format!("{at}: {first:?} and {second:?} overlap at {both:?}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn flatten(shape: Shape, clip: Rect, out: &mut Vec<(Shape, Rect)>) {
+        match shape {
+            Shape::Vec(all) => all.into_iter().for_each(|s| flatten(s, clip, out)),
+            shape => out.push((shape, clip)),
+        }
+    }
+
+    /// Every screen and dialog, from the smallest window to a large one.
+    #[test]
+    fn text_fits_and_the_window_rests() {
+        let sizes =
+            [(600.0, 400.0), (800.0, 560.0), (960.0, 540.0), (1000.0, 700.0), (1280.0, 800.0), (1920.0, 1080.0)];
+        let wrong: Vec<String> = std::thread::scope(|s| {
+            let runs = sizes.map(|(w, h)| s.spawn(move || every_screen(vec2(w, h))));
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        assert!(wrong.is_empty(), "{} problems:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    fn every_screen(size: egui::Vec2) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let mut rig = Rig::new(&format!("layout{}", size.x), size);
+        rig.gui.inside = true;
+        rig.check("welcome without a proxy", &mut wrong);
+        {
+            let _inside = rig._runtime.enter();
+            let target = |s| crate::proxy::forward_spec(s, false).unwrap().1;
+            let proxy = &rig.gui.app.proxy;
+            proxy.listen("127.0.0.1:0", Mode::Http).unwrap();
+            proxy.listen("127.0.0.1:0", Mode::Tcp(target("0=a-long-server-name.internal.example.com:5432"))).unwrap();
+            proxy.listen("0.0.0.0:0", Mode::Udp(target("0=10.0.0.1:53"))).unwrap();
+        }
+        rig.check("welcome", &mut wrong);
+        rig.gui.listeners_open = Some(true);
+        rig.check("listeners", &mut wrong);
+        rig.gui.listeners_open = None;
+        rig.gui.inside = false;
+        rig.check("empty list", &mut wrong);
+
+        let web = Flow { kind: "https".into(), host: "api.example.com".into(), port: 443, ..Flow::default() };
+        let path = "/v2/items/17/reviews?limit=20&include=author,photos&locale=en-GB";
+        let request =
+            format!("POST {path} HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 13\r\n\r\n{{\"quantity\":2}}");
+        let post = Flow { method: "POST".into(), path: path.into(), status: 201, note: "edited".into(), ..web.clone() };
+        let post = rig.flow(post, request.as_bytes(), b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}");
+        let note =
+            "TLS with the client failed: the client did not accept the certificate. Does it trust the SharkHook CA?";
+        let failed = rig.flow(Flow { kind: "tls".into(), note: note.into(), ..web.clone() }, b"", b"");
+        let stream = rig.flow(Flow { kind: "tcp".into(), port: 7000, ..web }, b"\x08\x96\x01\x12\x02hi", b"\0\x01");
+        rig.check("list", &mut wrong);
+        for (name, id) in [("web flow", post), ("failed flow", failed), ("stream", stream)] {
+            rig.gui.select(id);
+            rig.gui.inside = true;
+            for tab in [Tab::Decoded, Tab::Resend, Tab::Wireshark] {
+                rig.gui.detail.tab = tab;
+                rig.check(name, &mut wrong);
+            }
+        }
+        let rest = [Dialog::Certificate, Dialog::Android, Dialog::Help, Dialog::Browser(Offer::example())];
+        for dialog in rest.into_iter().chain(Form::each().map(Dialog::Listener)) {
+            rig.gui.dialog = Some(dialog);
+            rig.check("dialog", &mut wrong);
+        }
+        rig.gui.dialog = None;
+
+        {
+            let mut i = rig.gui.app.proxy.intercept.lock().unwrap();
+            i.on = true;
+            for id in 1..=6 {
+                let (reply, _) = tokio::sync::oneshot::channel();
+                let url = format!("https://api.example.com{path}");
+                i.held.push(HeldRequest { id, url, request: request.clone().into_bytes(), reply });
+            }
+        }
+        rig.gui.inside = false;
+        rig.check("held request", &mut wrong);
+        assert!(rig.gui.show_held && rig.gui.inside);
+        rig.gui.app.proxy.intercept.lock().unwrap().held.clear();
+        let proxy = rig.gui.app.proxy.clone();
+        let switch = Switch::default();
+        switch.send_replace(Rules { from_client: true, from_server: true, framing: Framing::Varint });
+        let (_, up, _) = proxy.store.new_flow().unwrap();
+        let flow = proxy.store.get(stream).unwrap();
+        let mut gate = RULES.sync_scope(switch, || Gate::new(&proxy.store, &proxy.messages, &flow, up));
+        assert!(gate.offer(b"\x05\x08\x01\x12\x01x".to_vec(), 1, Framing::Varint).is_none());
+        rig.gui.show_held = true;
+        rig.check("held message", &mut wrong);
+        // The first letter makes the text invalid. The next ones must still arrive.
+        let editor = Id::new(("editor", (true, 0_usize, "held message")));
+        rig.ctx.memory_mut(|m| m.request_focus(editor));
+        rig.typed = "x".into();
+        rig.check("held message with a mistake", &mut wrong);
+        assert_eq!(rig.ctx.memory(|m| m.focused()), Some(editor));
+        assert!(rig.gui.held.has_mistake());
+        drop(gate);
+        let switch = Switch::default();
+        switch.send_replace(Rules { from_client: true, ..Rules::default() });
+        let (_, up, _) = proxy.store.new_flow().unwrap();
+        let mut gate = RULES.sync_scope(switch, || Gate::new(&proxy.store, &proxy.messages, &flow, up));
+        assert!(gate.offer(vec![0xff; 10_005], 0, Framing::Reads).is_none());
+        rig.gui.show_held = true;
+        rig.check("long held message", &mut wrong);
+        wrong
+    }
+}

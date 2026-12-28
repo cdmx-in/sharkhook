@@ -95,17 +95,18 @@ pub fn to_bytes(text: &str) -> Result<Vec<u8>, String> {
     let mut open = vec![(0, Vec::new())];
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
-        let wrong = |what: &str| format!("line {}: {what}", i + 1);
+        let wrong = |what: &str| format!("Line {}: {what}.", i + 1);
         if line.is_empty() {
             continue;
         }
         if line == "}" {
             let (field, body) = open.pop().unwrap_or_default();
-            let Some((_, out)) = open.last_mut() else { return Err(wrong("this } closes nothing")) };
+            let Some((_, out)) = open.last_mut() else { return Err(wrong("this } has no { before it")) };
             put_bytes(out, field, &body);
             continue;
         }
-        let (field, rest) = line.split_once(':').ok_or_else(|| wrong("expected NUMBER: TYPE VALUE"))?;
+        let (field, rest) =
+            line.split_once(':').ok_or_else(|| wrong("write a field number, a type and a value, like 1: varint 7"))?;
         let field = field.trim().parse().ok().filter(|n| (1..=0x1fff_ffff_u64).contains(n));
         let field = field.ok_or_else(|| wrong("field numbers go from 1 to 536870911"))?;
         let rest = rest.trim_start();
@@ -115,7 +116,7 @@ pub fn to_bytes(text: &str) -> Result<Vec<u8>, String> {
             open.push((field, Vec::new()));
             continue;
         }
-        let Some((_, out)) = open.last_mut() else { return Err(wrong("nothing is open here")) };
+        let Some((_, out)) = open.last_mut() else { return Err(wrong("there is a } too many above")) };
         let number = || wrong(&format!("{value:?} is not a value for {kind}"));
         match kind {
             "varint" => {
@@ -140,13 +141,15 @@ pub fn to_bytes(text: &str) -> Result<Vec<u8>, String> {
             "string" => put_bytes(out, field, unquoted(value).map_err(|e| wrong(&e))?.as_bytes()),
             "bytes" => put_bytes(out, field, &from_hex(value).map_err(|e| wrong(&e))?),
             _ => {
-                return Err(wrong("types are varint, fixed32, fixed64, float, double, string, bytes and message {"));
+                return Err(wrong(
+                    "the type can be varint, fixed32, fixed64, float, double, string, bytes or message {",
+                ));
             }
         }
     }
     match open.pop() {
         Some((_, out)) if open.is_empty() => Ok(out),
-        _ => Err(format!("{} message {{ without its }}", open.len())),
+        _ => Err(format!("A message {{ is not closed with a }}. Missing: {}.", open.len())),
     }
 }
 
@@ -189,7 +192,7 @@ pub fn from_hex(text: &str) -> Result<Vec<u8>, String> {
     for word in text.split_whitespace() {
         if word.len() % 2 != 0 || !word.bytes().all(|b| b.is_ascii_hexdigit()) {
             let word: String = word.chars().take(20).collect();
-            return Err(format!("{word:?} is not pairs of hex digits"));
+            return Err(format!("{word:?} is not made of pairs of hex digits, like 0a ff."));
         }
         let digit = |b: u8| (b as char).to_digit(16).unwrap_or_default() as u8;
         out.extend(word.as_bytes().chunks(2).map(|p| digit(p[0]) << 4 | digit(p[1])));
@@ -307,7 +310,7 @@ mod tests {
         ] {
             assert!(to_bytes(bad).is_err(), "{bad}");
         }
-        assert!(to_bytes("1: varint 1\n2: nope").unwrap_err().starts_with("line 2:"));
+        assert!(to_bytes("1: varint 1\n2: nope").unwrap_err().starts_with("Line 2:"));
     }
 
     #[test]

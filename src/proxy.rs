@@ -32,7 +32,7 @@ use crate::{
     ca::Ca,
     dns::Names,
     intercept::{EDITED, Framing, Gate, Queue, RULES, Rules, Switch, pipe, rules_here},
-    store::{Flow, Rec, Store, warn},
+    store::{Flow, Rec, Store, changed, warn},
     transparent::{self, canonical},
     wire::{Body, Head, bad, framing, read_head, relay},
 };
@@ -114,11 +114,26 @@ pub struct Intercept {
 
 pub struct Listening {
     pub addr: SocketAddr,
-    pub what: String,
+    /// What it is: HTTP, TCP, TLS, UDP, Transparent or DNS.
+    pub kind: &'static str,
+    /// Where it leads, if that is fixed.
+    pub target: String,
     pub udp: bool,
     /// Which messages to hold on its TCP, TLS and UDP flows.
     pub rules: Switch,
     task: AbortHandle,
+}
+
+impl Listening {
+    pub fn what(&self) -> String {
+        match (self.kind, self.target.as_str()) {
+            ("HTTP", _) => "HTTP, HTTPS and SOCKS5 proxy".into(),
+            ("DNS", _) => format!("DNS over {}", if self.udp { "UDP" } else { "TCP" }),
+            ("Transparent", "") => "transparent".into(),
+            ("Transparent", to) => format!("transparent, else {to}"),
+            (kind, to) => format!("{kind} -> {to}"),
+        }
+    }
 }
 
 pub struct Proxy {
@@ -128,7 +143,7 @@ pub struct Proxy {
     /// Messages held on TCP, TLS and UDP flows.
     pub messages: Queue,
     pub listening: Mutex<Vec<Listening>>,
-    pub names: Names,
+    pub names: Mutex<Names>,
     /// Our newest connections, from and to: a firewall rule may send them back to us.
     dialed: Mutex<VecDeque<(SocketAddr, SocketAddr)>>,
     tls_config: ClientConfig,
@@ -166,7 +181,7 @@ pub fn forward_spec(spec: &str, tls: bool) -> io::Result<(String, Target)> {
     let (listen, target) = spec.split_once('=').ok_or_else(|| bad("expected LISTEN=HOST:PORT"))?;
     let (host, port) = authority(target, 0)?;
     if port == 0 {
-        return Err(bad("the target needs a port"));
+        return Err(bad("the server needs a port too, like db.example.com:5432"));
     }
     Ok((listen_addr(listen), Target { host, port, tls, ip: None }))
 }
@@ -353,7 +368,7 @@ impl Proxy {
             intercept: Mutex::default(),
             messages: Queue::default(),
             listening: Mutex::default(),
-            names: Names::default(),
+            names: Mutex::default(),
             dialed: Mutex::default(),
             tls_config,
         }
@@ -363,21 +378,33 @@ impl Proxy {
     /// Must be called inside the tokio runtime.
     pub fn listen(self: &Arc<Self>, addr: &str, mode: Mode) -> io::Result<SocketAddr> {
         let udp = matches!(mode, Mode::Udp(_) | Mode::Dns { udp: true });
-        let to = |t: &Target| format!("{}:{}", t.host, t.port);
-        let what = match &mode {
-            Mode::Http => "HTTP, HTTPS and SOCKS5 proxy".to_string(),
-            Mode::Tcp(t) => format!("TCP -> {}", to(t)),
-            Mode::Tls(t) => format!("TLS -> {}", to(t)),
-            Mode::Udp(t) => format!("UDP -> {}", to(t)),
-            Mode::Transparent(t) if t.host.is_empty() => "transparent".to_string(),
-            Mode::Transparent(t) => format!("transparent, else {}", to(t)),
-            Mode::Dns { udp } => format!("DNS over {}", if *udp { "UDP" } else { "TCP" }),
+        let (kind, target) = match &mode {
+            Mode::Http => ("HTTP", None),
+            Mode::Tcp(t) => ("TCP", Some(t)),
+            Mode::Tls(t) => ("TLS", Some(t)),
+            Mode::Udp(t) => ("UDP", Some(t)),
+            Mode::Transparent(t) => ("Transparent", Some(t).filter(|t| !t.host.is_empty())),
+            Mode::Dns { .. } => ("DNS", None),
         };
+        let target = target.map(|t| format!("{}:{}", t.host, t.port)).unwrap_or_default();
         let addr = addr.to_socket_addrs()?.next().ok_or_else(|| bad("cannot resolve listen address"))?;
+        let explain = |e: io::Error| {
+            let text = match e.kind() {
+                io::ErrorKind::AddrInUse => {
+                    format!("another program already uses port {}; choose another", addr.port())
+                }
+                io::ErrorKind::PermissionDenied => {
+                    format!("port {} needs administrator rights; ports from 1024 up do not", addr.port())
+                }
+                io::ErrorKind::AddrNotAvailable => format!("this machine does not have the address {}", addr.ip()),
+                _ => return e,
+            };
+            io::Error::new(e.kind(), text)
+        };
         let me = self.clone();
         let rules = Switch::default();
         let (local, task) = if udp {
-            let socket = std::net::UdpSocket::bind(addr)?;
+            let socket = std::net::UdpSocket::bind(addr).map_err(explain)?;
             socket.set_nonblocking(true)?;
             let socket = UdpSocket::from_std(socket)?;
             let local = socket.local_addr()?;
@@ -389,19 +416,19 @@ impl Proxy {
             };
             (local, task)
         } else {
-            let listener = std::net::TcpListener::bind(addr)?;
+            let listener = std::net::TcpListener::bind(addr).map_err(explain)?;
             listener.set_nonblocking(true)?;
             let listener = TcpListener::from_std(listener)?;
             (listener.local_addr()?, tokio::spawn(me.accept(listener, Arc::new(mode), rules.clone())))
         };
         let task = task.abort_handle();
-        self.listening.lock().unwrap().push(Listening { addr: local, what, udp, rules, task });
+        self.listening.lock().unwrap().push(Listening { addr: local, kind, target, udp, rules, task });
         Ok(local)
     }
 
     /// Address of the first HTTP proxy listener.
     pub fn http_addr(&self) -> Option<SocketAddr> {
-        self.listening.lock().unwrap().iter().find(|l| l.what.starts_with("HTTP")).map(|l| l.addr)
+        self.listening.lock().unwrap().iter().find(|l| l.kind == "HTTP").map(|l| l.addr)
     }
 
     /// Stops accepting on one listener; open connections finish.
@@ -766,6 +793,7 @@ impl Proxy {
             let id = i.next;
             i.held.push(Held { id, url, request, reply: tx });
         }
+        changed();
         rx.await.unwrap_or(None)
     }
 

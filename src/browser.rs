@@ -119,6 +119,13 @@ pub struct Offer {
     pub size: u64,
 }
 
+#[cfg(test)]
+impl Offer {
+    pub fn example() -> Offer {
+        Offer { url: format!("{FILES}151.0.7000.10{}", BUILD.0), size: 210_000_000 }
+    }
+}
+
 impl std::fmt::Display for Offer {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let version = self.url[FILES.len()..].split('/').next().unwrap_or_default();

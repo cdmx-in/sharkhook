@@ -9,7 +9,6 @@ mod browser;
 mod ca;
 mod decode;
 mod dns;
-mod editor;
 mod gui;
 mod intercept;
 mod pcap;
@@ -22,7 +21,6 @@ mod wire;
 use std::{
     error::Error,
     io::{self, Write},
-    net::IpAddr,
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
@@ -119,8 +117,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
             }
             "--resolver" => {
                 let v = value()?;
-                let addr = v.parse().or_else(|_| v.parse().map(|ip: IpAddr| (ip, 53).into()));
-                o.names.upstream = Some(addr.map_err(|_| format!("--resolver takes IP or IP:PORT, not {v}"))?);
+                o.names.upstream =
+                    Some(dns::resolver(&v).ok_or(format!("--resolver takes an IP address or IP:PORT, not {v}"))?);
             }
             "--project" => o.project = Some(value()?.into()),
             "--insecure" => o.insecure = true,
@@ -152,8 +150,8 @@ fn open_proxy(o: &Options) -> Result<Arc<Proxy>, Box<dyn Error>> {
     let home = home()?;
     let ca = ca::Ca::load_or_create(&home)?;
     let store = Store::open(&o.project.clone().unwrap_or_else(|| home.join("project")))?;
-    let mut proxy = Proxy::new(store, ca, o.insecure);
-    proxy.names = o.names.clone();
+    let proxy = Proxy::new(store, ca, o.insecure);
+    *proxy.names.lock().unwrap() = o.names.clone();
     Ok(Arc::new(proxy))
 }
 
@@ -162,7 +160,7 @@ fn start(proxy: &Arc<Proxy>, listen: Option<&str>, forwards: Vec<(String, Mode)>
     let http = listen.unwrap_or(DEFAULT_LISTEN);
     let http = (http != "none").then(|| (http.to_string(), Mode::Http));
     for (addr, mode) in http.into_iter().chain(forwards) {
-        proxy.listen(&addr, mode).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+        proxy.listen(&addr, mode).map_err(|e| format!("Could not listen on {addr}: {e}."))?;
     }
     Ok(())
 }
@@ -213,13 +211,13 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
             runtime.block_on(async {
                 start(&proxy, o.listen.as_deref(), o.forwards)?;
                 for l in proxy.listening.lock().unwrap().iter() {
-                    writeln!(out, "listening on {} ({})", l.addr, l.what)?;
+                    writeln!(out, "listening on {} ({})", l.addr, l.what())?;
                     if !l.addr.ip().is_loopback() {
                         writeln!(out, "warning: other machines can reach {} and use it", l.addr)?;
                     }
                 }
                 #[cfg(target_os = "linux")]
-                for l in proxy.listening.lock().unwrap().iter().filter(|l| l.what.starts_with("transparent")) {
+                for l in proxy.listening.lock().unwrap().iter().filter(|l| l.kind == "Transparent") {
                     write!(out, "{}", transparent::redirect_help(l.addr))?;
                 }
                 writeln!(out, "certificate: {}", proxy.ca.path.display())?;
