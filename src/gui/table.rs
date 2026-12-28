@@ -8,8 +8,9 @@ use eframe::egui::{
 use time::{OffsetDateTime, UtcOffset};
 
 use super::{
+    Tool,
     theme::{bold, colors, icon, tint},
-    widgets::{Look, button, cell, depths, field, item, select, since_shown, soft},
+    widgets::{Look, button, cell, depths, field, item, key_item, select, since_shown, soft},
 };
 use crate::store::{Flow, Store};
 
@@ -78,7 +79,8 @@ impl Default for Table {
 
 pub enum Picked {
     Open(u64),
-    Resend(u64),
+    To(Tool, u64),
+    Curl(u64),
     Copy(String),
 }
 
@@ -450,14 +452,32 @@ impl Table {
 
         let mut picked = response.clicked().then_some(Picked::Open(flow.id));
         response.context_menu(|ui| {
-            ui.set_width(200.0);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            if item(ui, false, icon::COPY, "Copy address").clicked() {
-                picked = Some(Picked::Copy(flow.url()));
-                ui.close();
+            ui.set_width(216.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let mut chosen = None;
+            if flow.is_http() {
+                if key_item(ui, icon::RESEND, "Send to Repeater", "Ctrl+R").clicked() {
+                    chosen = Some(Picked::To(Tool::Repeater, flow.id));
+                }
+                if key_item(ui, icon::START, "Send to Intruder", "Ctrl+I").clicked() {
+                    chosen = Some(Picked::To(Tool::Intruder, flow.id));
+                }
             }
-            if flow.is_http() && item(ui, false, icon::RESEND, "Edit and resend").clicked() {
-                picked = Some(Picked::Resend(flow.id));
+            if item(ui, false, icon::UDP, "Send to Comparer").clicked() {
+                chosen = Some(Picked::To(Tool::Comparer, flow.id));
+            }
+            if item(ui, false, icon::HEX, "Send to Decoder").clicked() {
+                chosen = Some(Picked::To(Tool::Decoder, flow.id));
+            }
+            ui.separator();
+            if item(ui, false, icon::COPY, "Copy address").clicked() {
+                chosen = Some(Picked::Copy(flow.url()));
+            }
+            if flow.is_http() && item(ui, false, icon::COPY, "Copy as curl (bash)").clicked() {
+                chosen = Some(Picked::Curl(flow.id));
+            }
+            if chosen.is_some() {
+                picked = chosen;
                 ui.close();
             }
         });
@@ -491,7 +511,7 @@ impl Table {
                         self.clear_filters();
                     }
                 } else {
-                    ui.label(RichText::new(icon::WIRESHARK).size(26.0).color(c.accent));
+                    ui.label(RichText::new(icon::WAVES).size(26.0).color(c.accent));
                     ui.label(RichText::new("Quiet waters").family(bold()).size(16.0));
                     soft(ui, "Traffic appears here as soon as an app sends some.");
                 }

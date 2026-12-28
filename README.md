@@ -15,6 +15,7 @@
   <a href="#-get-it">Get it</a> ·
   <a href="#-start">Start</a> ·
   <a href="#-what-it-does">What it does</a> ·
+  <a href="docs/intruder.md">Intruder and AI assistants</a> ·
   <a href="#-recipes">Recipes</a> ·
   <a href="#-command-line">Command line</a> ·
   <a href="#-limits">Limits</a>
@@ -44,7 +45,11 @@ and Windows, with a window and a command line.
 | <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Decoders** | A field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, ADB (Android Debug Bridge) with its shell and file streams, JSON, form data, gzip, deflate, Brotli and Zstandard. |
 | <img src="docs/art/hold.svg" width="20" height="20" alt="" align="top"> | **Hold** | Stop a request, edit it, then forward or drop it. On TCP, TLS and UDP flows, hold and edit binary messages in either direction, as hex or as Protocol Buffers fields. |
 | <img src="docs/art/resend.svg" width="20" height="20" alt="" align="top"> | **Resend** | Send a recorded request again, with changes. |
-| <img src="docs/art/export.svg" width="20" height="20" alt="" align="top"> | **Export to `.pcap`** | Use Wireshark's decoders on the decrypted traffic. |
+| <img src="docs/art/resend.svg" width="20" height="20" alt="" align="top"> | **Repeater** | Change a request, send it, read the answer, as often as you like. Each tab keeps its history. |
+| <img src="docs/art/forward.svg" width="20" height="20" alt="" align="top"> | **Intruder** | Send one request many times with payloads in marked places, and sort the answers to find the odd one. [How](docs/intruder.md) |
+| <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Decoder and Comparer** | Encode, decode and hash in steps; see two messages line by line. |
+| <img src="docs/art/cli.svg" width="20" height="20" alt="" align="top"> | **For AI assistants** | `sharkhook mcp` lets an assistant read the flows and send requests, to the hosts you allow. [How](docs/intruder.md#ai-assistants-mcp) |
+| <img src="docs/art/export.svg" width="20" height="20" alt="" align="top"> | **Export to `.pcap`** | Open the decrypted traffic in other packet tools. |
 
 ## <img src="docs/art/get.svg" width="24" height="24" alt="" align="top"> Get it
 
@@ -93,6 +98,8 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 
 ## <img src="docs/art/window.svg" width="24" height="24" alt="" align="top"> The window
 
+- The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder** and **Comparer**. Right-click a
+  flow to send it to one, or to copy it as a `curl` command.
 - **Hold requests** makes each request wait for you, all of them or only addresses with a certain text. What waits is
   orange, and nothing else is.
 - **Listeners**, at the bottom, are the addresses apps connect to. **Add a listener** covers everything in the
@@ -103,8 +110,9 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 | Key | What it does |
 | --- | --- |
 | Up, Down, Page Up, Page Down, Home, End | Move through the flows |
-| Ctrl+F | Search |
-| Ctrl+Enter | Forward what is held, or send an edited request |
+| Ctrl+R, Ctrl+I | Send the chosen flow to Repeater or Intruder |
+| Ctrl+F | Search the flows |
+| Ctrl+Enter | Forward what is held, or send from Repeater |
 | Esc | Close a dialog, go back, or clear the search |
 | Ctrl+Plus, Ctrl+Minus | Make everything larger or smaller |
 | F1 | Show the keys |
@@ -150,7 +158,8 @@ sharkhook run --tcp 9000=db.internal:5432 --udp 5300=10.0.0.1:53 --tls 8443=brok
 <summary><img src="docs/art/android.svg" width="20" height="20" alt="" align="top">&nbsp; <b>Android</b>: capture a phone or tablet over USB</summary>
 <br>
 
-Turn on USB debugging on the device, connect it, then press **Android** in the window or run:
+Turn on USB debugging on the device and connect it. In the window, press **Android** and then **Capture** beside the
+device. Or run:
 
 ```sh
 sharkhook android                 # --serial SERIAL when several devices are connected
@@ -160,7 +169,7 @@ This needs `adb` from Android's platform-tools (on `PATH`, in `ANDROID_HOME`, or
 a port with `adb reverse`, sets the device's HTTP proxy, copies the certificate to its Download folder as
 `sharkhook-ca.crt`, and prints how to install it.
 
-**Stop SharkHook before you unplug the device.** Ctrl-C, closing the window, stopping the proxy or **Undo** put back
+**Stop SharkHook before you unplug the device.** Ctrl-C, closing the window, stopping the proxy or **Stop** put back
 the proxy the device had. Until then a device without SharkHook has no internet. After a crash or an unplugged cable,
 connect it again and run `sharkhook android --off`. A device whose proxy could not be put back exactly (a proxy
 script, or exceptions set by an administrator) is refused and left unchanged.
@@ -305,7 +314,9 @@ sharkhook run                 Record without a window
 sharkhook list [TEXT]         List the flows
 sharkhook show ID             Decode one flow
 sharkhook resend ID           Send a request again (--file sends your own bytes)
-sharkhook pcap FILE [ID...]   Save flows for Wireshark
+sharkhook pcap FILE [ID...]   Save flows as a packet capture
+sharkhook intrude ID ...      Send a request many times with payloads (docs/intruder.md)
+sharkhook mcp                 Let an AI assistant use SharkHook
 sharkhook --help              Everything else
 ```
 
@@ -313,7 +324,8 @@ sharkhook --help              Everything else
 
 > [!IMPORTANT]
 > Flows are stored in `~/.sharkhook/project` (change with `--project`). They hold passwords, cookies and tokens, as
-> do `.pcap` exports. The certificate authority is made on your machine; keep `~/.sharkhook/ca.key` private, and
+> do `.pcap` exports. An AI assistant connected with `sharkhook mcp` can read them, and what it reads goes to the
+> company that runs its model. The certificate authority is made on your machine; keep `~/.sharkhook/ca.key` private, and
 > remove the certificate from your trust store when you are done with it.
 >
 > On Linux only you can read these files. On Windows they have the rights of their folder, so keep `--project` inside your

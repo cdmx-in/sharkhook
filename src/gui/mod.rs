@@ -1,14 +1,20 @@
-//! The window: flows on the left, one of them on the right, listeners below. The look is in `theme` and `widgets`.
+//! The window: the tools along the top. Proxy has the flows with the chosen one below, the others work on requests
+//! handed to them. The look is in `theme` and `widgets`.
 
+mod attack;
 mod detail;
 mod dialogs;
 mod held;
 mod listeners;
+mod message;
+mod repeater;
 mod table;
 mod theme;
+mod tools;
 mod widgets;
 
 use std::{
+    cell::RefCell,
     io,
     net::SocketAddr,
     path::PathBuf,
@@ -17,8 +23,8 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Context, Id, Key, Layout, Margin, Modifiers, RichText, Stroke, ThemePreference, Ui, UserAttentionType,
-    ViewportCommand, vec2,
+    self, Align, Color32, Context, Id, Key, Layout, Margin, Modifiers, RichText, Stroke, ThemePreference, Ui,
+    UserAttentionType, ViewportCommand, vec2,
 };
 use tokio::runtime::Handle;
 
@@ -26,20 +32,22 @@ use crate::{
     android::Android,
     browser::{self, Offer},
     pcap,
-    proxy::{DEFAULT_LISTEN, Mode, Proxy},
-    store::{ON_CHANGE, changed},
+    proxy::{DEFAULT_LISTEN, Mode, Proxy, Target},
+    send,
+    store::{ON_CHANGE, changed, joined},
 };
-use detail::{Detail, Start, Tab};
-use dialogs::{Dialog, Form};
+use detail::{Detail, Share, Start};
+use dialogs::{Devices, Dialog, Form, Said};
 use held::Held;
+use message::Show;
 use table::{Picked, Table, thousands};
 use theme::{colors, icon, strong};
-use widgets::{Look, Notices, Tone, button, choice, field, grip, item, menu, switch};
+use widgets::{Look, Notices, Tone, button, choice, field, grip, item, menu, since_shown, soft, switch};
 
-/// From this width on, flows and details are side by side.
+/// From this width on, the flows are above the chosen one, not instead of it.
 const BOTH: f32 = 1000.0;
-/// From this width on, the toolbar has words.
-const WORDS: f32 = 1240.0;
+/// From this width on, the buttons at the top right have words.
+const WORDS: f32 = 1380.0;
 /// A screen lower than this, in points, has no room for the usual window with its title and the task bar.
 const LOW_SCREEN: f32 = 900.0;
 
@@ -54,11 +62,57 @@ struct App {
     /// A browser that can be downloaded, for the dialog to offer.
     offer: Arc<Mutex<Option<Offer>>>,
     android: Arc<Android>,
-    android_text: Arc<Mutex<String>>,
+    android_text: Arc<Mutex<Said>>,
+    /// What one part of the window gives to a tool, taken up after the frame.
+    handed: RefCell<Vec<Hand>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub enum Tool {
+    #[default]
+    Proxy,
+    Repeater,
+    Intruder,
+    Decoder,
+    Comparer,
+}
+
+const TOOLS: [(Tool, &str, &str); 5] = [
+    (Tool::Proxy, icon::WAVES, "Proxy"),
+    (Tool::Repeater, icon::RESEND, "Repeater"),
+    (Tool::Intruder, icon::START, "Intruder"),
+    (Tool::Decoder, icon::HEX, "Decoder"),
+    (Tool::Comparer, icon::UDP, "Comparer"),
+];
+
+impl Tool {
+    fn color(self, c: &theme::Colors) -> Color32 {
+        match self {
+            Tool::Proxy => c.accent,
+            Tool::Repeater => c.info,
+            Tool::Intruder => c.warn,
+            Tool::Decoder => c.mark,
+            Tool::Comparer => c.good,
+        }
+    }
+}
+
+/// Something for a tool to work on.
+pub enum Hand {
+    Repeater(Target, Vec<u8>),
+    Intruder(Target, Vec<u8>),
+    Decoder(Vec<u8>),
+    /// A name for it and the message.
+    Comparer(String, Vec<u8>),
 }
 
 struct Gui {
     app: App,
+    tool: Tool,
+    repeater: repeater::Repeater,
+    intruder: attack::Intruder,
+    decoder: tools::Decoder,
+    comparer: tools::Comparer,
     table: Table,
     detail: Detail,
     held: Held,
@@ -73,10 +127,10 @@ struct Gui {
     listeners_open: Option<bool>,
     /// Set by dragging; until then there is room for every listener.
     listeners_height: Option<f32>,
-    /// How much of the width the list has.
-    split: f32,
+    /// How much of the height the chosen flow has.
+    split: Share,
     dialog: Option<Dialog>,
-    android_serial: String,
+    devices: Devices,
     /// The user was told that a device could not be put back, and closes the window anyway.
     close_anyway: bool,
     typing: bool,
@@ -102,6 +156,7 @@ pub fn run(
         offer: Arc::default(),
         android,
         android_text: Arc::default(),
+        handed: RefCell::default(),
     };
     if let Some(problem) = problem {
         app.notices.say("start", Tone::Bad, problem);
@@ -152,6 +207,10 @@ const THEMES: [(ThemePreference, &str, &str, &str); 3] = [
 ];
 
 impl App {
+    fn hand(&self, what: Hand) {
+        self.handed.borrow_mut().push(what);
+    }
+
     fn saved_theme(&self) -> ThemePreference {
         let saved = std::fs::read_to_string(self.home.join("theme")).unwrap_or_default();
         THEMES.iter().find(|t| t.1 == saved.trim()).map_or(ThemePreference::System, |t| t.0)
@@ -238,7 +297,7 @@ impl App {
         let (proxy, notices) = (self.proxy.clone(), self.notices.clone());
         std::thread::spawn(move || match pcap::export(&proxy.store, &ids, &path) {
             Ok(()) => {
-                let text = "Saved for Wireshark as all.pcap in the project folder. It holds decrypted traffic, so share it with care.";
+                let text = "Saved as the packet capture all.pcap in the project folder. It holds decrypted traffic, so share it with care.";
                 notices.saved("export", text, path);
             }
             Err(e) => notices.say("export", Tone::Bad, format!("The export failed: {e}")),
@@ -248,9 +307,9 @@ impl App {
     /// Runs adb away from the window and keeps what it said.
     fn adb(&self, job: impl FnOnce(&Android) -> io::Result<String> + Send + 'static) {
         let (android, text) = (self.android.clone(), self.android_text.clone());
-        *text.lock().unwrap() = "Working on it.".into();
+        *text.lock().unwrap() = Said::Working;
         std::thread::spawn(move || {
-            let said = job(&android).unwrap_or_else(|e| e.to_string());
+            let said = job(&android).map_or_else(|e| Said::Failed(e.to_string()), Said::Done);
             *text.lock().unwrap() = said;
             changed();
         });
@@ -261,6 +320,11 @@ impl Gui {
     fn new(app: App) -> Gui {
         Gui {
             app,
+            tool: Tool::Proxy,
+            repeater: repeater::Repeater::default(),
+            intruder: attack::Intruder::default(),
+            decoder: tools::Decoder::default(),
+            comparer: tools::Comparer::default(),
             table: Table::default(),
             detail: Detail::default(),
             held: Held::default(),
@@ -271,9 +335,9 @@ impl Gui {
             proxy_was: None,
             listeners_open: None,
             listeners_height: None,
-            split: 0.48,
+            split: Share(0.6),
             dialog: None,
-            android_serial: String::new(),
+            devices: Devices::default(),
             close_anyway: false,
             typing: false,
             fitted: false,
@@ -282,53 +346,25 @@ impl Gui {
 
     fn toolbar(&mut self, ui: &mut Ui) {
         let width = ui.available_width();
-        let (words, narrow) = (width >= WORDS - 24.0, width < BOTH - 24.0);
+        let narrow = width < BOTH - 24.0;
         let c = colors(ui);
-        let (waiting, newest) = self.held_before;
-        let mut on = false;
+        let waiting = self.held_before.0;
         ui.horizontal(|ui| {
-            let (mark, _) = ui.allocate_exact_size(vec2(26.0, 32.0), egui::Sense::hover());
+            let (mark, _) = ui.allocate_exact_size(vec2(26.0, 36.0), egui::Sense::hover());
             theme::paint_hook(ui.painter(), mark.center(), 24.0, c.accent);
-            if width > 760.0 {
+            if width > 840.0 {
                 ui.label(strong("SharkHook").size(16.0));
-                ui.add_space(6.0);
+                ui.add_space(8.0);
             }
-            let now = self.app.proxy.http_addr();
-            self.proxy_was = now.or(self.proxy_was);
-            match now {
-                Some(addr) => {
-                    let tip = "The proxy is listening here. Click to copy the address.";
-                    if choice(ui, true, icon::TCP, &addr.to_string()).on_hover_text(tip).clicked() {
-                        ui.ctx().copy_text(addr.to_string());
-                        self.app.notices.say("copy", Tone::Good, format!("Copied {addr}."));
-                    }
-                    let text = if width < 700.0 {
-                        ""
-                    } else if narrow {
-                        "Browser"
-                    } else {
-                        "Open test browser"
-                    };
-                    let tip = "A separate browser that already uses this proxy and trusts its certificate";
-                    if button(ui, Look::Primary, icon::BROWSER, text).on_hover_text(tip).clicked() {
-                        self.app.open_browser(addr);
-                    }
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (tool, icon, name) in TOOLS {
+                let text = if width < 680.0 { "" } else { name };
+                let count = if tool == Tool::Proxy { waiting } else { 0 };
+                let color = if count > 0 { c.hold } else { tool.color(c) };
+                let response = widgets::tool(ui, self.tool == tool, color, icon, text, count);
+                if response.on_hover_text(name).clicked() {
+                    self.tool = tool;
                 }
-                None => {
-                    ui.label(RichText::new(format!("{}  No proxy", icon::BAD)).color(c.bad))
-                        .on_hover_text("Apps and the test browser cannot reach SharkHook until it runs.");
-                    if button(ui, Look::Primary, icon::START, "Start proxy").clicked() {
-                        self.app.start_proxy(self.proxy_was);
-                    }
-                }
-            }
-            ui.add_space(4.0);
-            on = self.hold(ui, if narrow { "Hold" } else { "Hold requests" });
-            if on && words {
-                self.hold_filter(ui, 200.0);
-            }
-            if waiting > 0 && held::sign(ui, waiting, newest).clicked() {
-                (self.show_held, self.inside) = (true, true);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -346,13 +382,57 @@ impl Gui {
                 let look = button(ui, Look::Quiet, now, "").on_hover_text("Light or dark");
                 menu(&look, 220.0, |ui| self.app.themes(ui));
                 self.tools(ui, |ui, icon, text, tip| {
-                    // Holding takes some of their room.
-                    let named = words && icon != icon::HELP && (!on || width > 1420.0);
+                    let named = width >= WORDS && icon != icon::HELP;
                     button(ui, Look::Quiet, icon, if named { text } else { "" }).on_hover_text(tip).clicked()
                 });
             });
         });
-        if on && !words {
+        if self.tool == Tool::Proxy {
+            self.proxy_bar(ui);
+        }
+    }
+
+    /// Where the proxy listens and whether it holds requests.
+    fn proxy_bar(&mut self, ui: &mut Ui) {
+        let width = ui.available_width();
+        let c = colors(ui);
+        let (waiting, newest) = self.held_before;
+        let inline = width >= 860.0;
+        let mut on = false;
+        ui.horizontal(|ui| {
+            let now = self.app.proxy.http_addr();
+            self.proxy_was = now.or(self.proxy_was);
+            match now {
+                Some(addr) => {
+                    let tip = "The proxy is listening here. Click to copy the address.";
+                    if choice(ui, true, icon::TCP, &addr.to_string()).on_hover_text(tip).clicked() {
+                        ui.ctx().copy_text(addr.to_string());
+                        self.app.notices.say("copy", Tone::Good, format!("Copied {addr}."));
+                    }
+                    let text = if width < 600.0 { "Browser" } else { "Open test browser" };
+                    let tip = "A separate browser that already uses this proxy and trusts its certificate";
+                    if button(ui, Look::Primary, icon::BROWSER, text).on_hover_text(tip).clicked() {
+                        self.app.open_browser(addr);
+                    }
+                }
+                None => {
+                    ui.label(RichText::new(format!("{}  No proxy", icon::BAD)).color(c.bad))
+                        .on_hover_text("Apps and the test browser cannot reach SharkHook until it runs.");
+                    if button(ui, Look::Primary, icon::START, "Start proxy").clicked() {
+                        self.app.start_proxy(self.proxy_was);
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            on = self.hold(ui, if width < 600.0 { "Hold" } else { "Hold requests" });
+            if on && inline {
+                self.hold_filter(ui, 220.0);
+            }
+            if waiting > 0 && held::sign(ui, waiting, newest).clicked() {
+                (self.show_held, self.inside) = (true, true);
+            }
+        });
+        if on && !inline {
             self.hold_filter(ui, width);
         }
     }
@@ -362,7 +442,7 @@ impl Gui {
         if add(ui, icon::HELP, "Keys and help", "Keys and help (F1)") {
             self.dialog = Some(Dialog::Help);
         }
-        if add(ui, icon::EXPORT, "Export", "Save all flows as a .pcap file for Wireshark") {
+        if add(ui, icon::EXPORT, "Export", "Save all flows as a .pcap packet capture") {
             self.app.export();
         }
         if add(ui, icon::CERTIFICATE, "Certificate", "The certificate other apps have to trust") {
@@ -406,6 +486,7 @@ impl Gui {
             let tip = if open { "Hide the listeners" } else { "Show the listeners" };
             if ui.add(toggle).on_hover_text(tip).clicked() {
                 self.listeners_open = Some(!open);
+                self.tool = Tool::Proxy;
             }
             if holding > 0 {
                 ui.label(RichText::new(format!("{}  {holding} holding messages", icon::HOLD)).size(13.0).color(c.hold));
@@ -446,9 +527,15 @@ impl Gui {
                 self.select(id);
                 self.inside = true;
             }
-            Some(Picked::Resend(id)) => {
+            Some(Picked::To(tool, id)) => {
                 self.select(id);
-                (self.inside, self.detail.tab) = (true, Tab::Resend);
+                self.give(tool, id);
+            }
+            Some(Picked::Curl(id)) => {
+                if let Some((flow, request)) = self.request_of(id) {
+                    ui.ctx().copy_text(send::curl(&send::target_of(&flow), &request));
+                    self.app.notices.say("copy", Tone::Good, "Copied as a curl command.");
+                }
             }
             Some(Picked::Copy(text)) => {
                 ui.ctx().copy_text(text);
@@ -458,11 +545,76 @@ impl Gui {
         }
     }
 
+    fn request_of(&self, id: u64) -> Option<(crate::store::Flow, Vec<u8>)> {
+        let store = &self.app.proxy.store;
+        let flow = store.get(id)?;
+        Some((flow, joined(&store.chunks(id).ok()?, true)))
+    }
+
+    /// Hands a captured flow to a tool.
+    fn give(&mut self, tool: Tool, id: u64) {
+        let Some((flow, request)) = self.request_of(id) else { return };
+        let target = send::target_of(&flow);
+        match tool {
+            Tool::Repeater if flow.is_http() => self.app.hand(Hand::Repeater(target, request)),
+            Tool::Intruder if flow.is_http() => self.app.hand(Hand::Intruder(target, request)),
+            Tool::Decoder => self.app.hand(Hand::Decoder(request)),
+            Tool::Comparer => {
+                let name = format!("Flow {id}");
+                // An answer is what usually differs.
+                let response = self.app.proxy.store.chunks(id).map(|c| joined(&c, false)).unwrap_or_default();
+                let what = if response.is_empty() { request } else { response };
+                self.app.hand(Hand::Comparer(name, what));
+            }
+            _ => self.app.notices.say("hand", Tone::Info, "Only web requests can be sent again."),
+        }
+    }
+
+    /// Takes what was handed over and shows the tool that has it.
+    fn take_handed(&mut self, ctx: &Context) {
+        for what in std::mem::take(&mut *self.app.handed.borrow_mut()) {
+            self.tool = match what {
+                Hand::Repeater(target, request) => {
+                    self.repeater.add(&target, request);
+                    Tool::Repeater
+                }
+                Hand::Intruder(target, request) => {
+                    if !self.intruder.add(&target, request) {
+                        let why = "Intruder takes requests that are text of up to 256 KiB. This one is not.";
+                        self.app.notices.say("hand", Tone::Bad, why);
+                        continue;
+                    }
+                    Tool::Intruder
+                }
+                Hand::Decoder(bytes) => {
+                    self.decoder.add(bytes);
+                    Tool::Decoder
+                }
+                Hand::Comparer(name, message) => {
+                    // The tool opens once both sides are there.
+                    if !self.comparer.add(name, &message) {
+                        self.app.notices.say("hand", Tone::Good, "Comparer has one side. Send it another to compare.");
+                        continue;
+                    }
+                    self.app.notices.clear("hand");
+                    Tool::Comparer
+                }
+            };
+            ctx.request_repaint();
+        }
+    }
+
     fn details(&mut self, ui: &mut Ui, alone: bool) {
         let back = if self.show_held && self.held_before.0 > 0 {
             self.held.show(ui, &self.app, alone)
         } else if let Some(id) = self.selected {
             self.detail.show(ui, &self.app, id, alone)
+        } else if !alone && !self.app.proxy.store.flows().is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                soft(ui, "Pick a flow above to see its request and response.");
+            });
+            false
         } else {
             match detail::welcome(ui, &self.app) {
                 Some(Start::Browser) => match self.app.proxy.http_addr() {
@@ -488,8 +640,16 @@ impl Gui {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
             self.dialog = Some(Dialog::Help);
         }
-        if self.dialog.is_some() || egui::Popup::is_any_open(ctx) {
+        if self.dialog.is_some() || egui::Popup::is_any_open(ctx) || self.tool != Tool::Proxy {
             return;
+        }
+        if let Some(id) = self.selected {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
+                self.give(Tool::Repeater, id);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::I)) {
+                self.give(Tool::Intruder, id);
+            }
         }
         let search = Id::new("search");
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
@@ -543,7 +703,8 @@ impl Gui {
             && let Err(e) = self.app.android.stop()
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            *self.app.android_text.lock().unwrap() = format!("{e}\n\nClose the window again to leave it like this.");
+            let text = format!("{e}\n\nClose the window again to leave it like this.");
+            *self.app.android_text.lock().unwrap() = Said::Failed(text);
             self.dialog = Some(Dialog::Android);
             self.close_anyway = true;
         }
@@ -570,7 +731,8 @@ impl Gui {
         let opened = self.app.open_flow.lock().unwrap().take();
         if let Some(id) = opened {
             self.select(id);
-            (self.detail.tab, self.inside) = (Tab::Decoded, true);
+            self.detail.view_as(Show::Pretty);
+            (self.tool, self.inside) = (Tool::Proxy, true);
         }
         if let Some(offer) = self.app.offer.lock().unwrap().take() {
             self.dialog = Some(Dialog::Browser(offer));
@@ -583,30 +745,35 @@ impl Gui {
         let bar = egui::Frame::new().fill(c.bg);
         let top = bar.inner_margin(Margin::symmetric(12, 8));
         let top = egui::Panel::top("toolbar").frame(top).show_separator_line(false).show(ui, |ui| self.toolbar(ui));
-        // Orange while something can be held.
+        // The colour of the tool, or orange while something can be held.
         let holds = |l: &crate::proxy::Listening| l.rules.borrow().from_client || l.rules.borrow().from_server;
         let holding =
             self.app.proxy.intercept.lock().unwrap().on || self.app.proxy.listening.lock().unwrap().iter().any(holds);
         let t = ctx.animate_bool_with_time(Id::new("holding"), holding, 0.24);
         let edge = top.response.rect;
-        let line = Stroke::new(1.0 + t, c.line.lerp_to_gamma(c.hold, t));
+        let under = if self.tool == Tool::Proxy { c.line } else { theme::tint(self.tool.color(c), 0.5) };
+        let line = Stroke::new(1.0 + t, under.lerp_to_gamma(c.hold, t));
         ui.painter().hline(edge.x_range(), edge.bottom(), line);
 
-        // In a low window the list needs the room more.
-        let mut open = self.listeners_open.unwrap_or(size.y >= 640.0);
+        let proxy = self.tool == Tool::Proxy;
+        let mut open = self.listeners_open.unwrap_or(false);
         let status = bar.inner_margin(Margin::symmetric(14, 5));
-        egui::Panel::bottom("status").frame(status).show(ui, |ui| self.status(ui, open));
+        egui::Panel::bottom("status").frame(status).show(ui, |ui| self.status(ui, open && proxy));
 
         let listeners =
             egui::Frame::new().fill(c.panel).inner_margin(Margin { left: 14, right: 14, top: 8, bottom: 0 });
         let most = (size.y * 0.45).max(110.0);
         let count = self.app.proxy.listening.lock().unwrap().len().max(1) as f32;
         let height = self.listeners_height.unwrap_or(92.0 + 38.0 * count).clamp(100.0, most);
-        let shown = egui::Panel::bottom("listeners").frame(listeners).exact_size(height).show_collapsible(
-            ui,
-            &mut open,
-            |ui| listeners::show(ui, &self.app),
-        );
+        let shown = proxy
+            .then(|| {
+                egui::Panel::bottom("listeners").frame(listeners).exact_size(height).show_collapsible(
+                    ui,
+                    &mut open,
+                    |ui| listeners::show(ui, &self.app),
+                )
+            })
+            .flatten();
         let below = 32.0 + shown.as_ref().map_or(0.0, |s| s.response.rect.height());
         let edge = shown.as_ref().map(|s| s.response.rect);
         if let Some((add, android)) = shown.map(|s| s.inner) {
@@ -619,32 +786,41 @@ impl Gui {
         }
 
         let pane = egui::Frame::new().fill(c.panel).inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 8 });
-        let mut between = None;
-        if !narrow {
-            let width = (size.x * self.split).clamp(380.0, size.x - 420.0);
-            let list = egui::Panel::left("flows").frame(pane).resizable(false).exact_size(width);
-            between = Some(list.show(ui, |ui| self.list(ui)).response.rect);
-        }
         egui::CentralPanel::default().frame(pane).show(ui, |ui| {
-            if narrow && !self.inside {
-                self.list(ui);
-            } else {
-                self.details(ui, narrow);
+            // Each tool fades in when it is chosen.
+            ui.set_opacity(0.4 + 0.6 * since_shown(ui.ctx(), Id::new(("tool", self.tool as u8)), 0.16));
+            match self.tool {
+                Tool::Proxy if narrow && !self.inside => self.list(ui),
+                Tool::Proxy if narrow => self.details(ui, true),
+                Tool::Proxy if self.app.proxy.store.flows().is_empty() && self.held_before.0 == 0 => {
+                    self.details(ui, false);
+                }
+                Tool::Proxy => {
+                    let mut split = Share(self.split.0);
+                    detail::panes(ui, &mut split, false, |ui, top| {
+                        if top {
+                            self.list(ui);
+                        } else {
+                            self.details(ui, false);
+                        }
+                    });
+                    self.split = split;
+                }
+                Tool::Repeater => self.repeater.show(ui, &self.app),
+                Tool::Intruder => self.intruder.show(ui, &self.app),
+                Tool::Decoder => self.decoder.show(ui, &self.app),
+                Tool::Comparer => self.comparer.show(ui),
             }
         });
-        if let Some(rect) = between
-            && let Some(to) = grip(ui, "between list and details", rect.with_min_x(rect.right() - 1.0))
-        {
-            self.split = (to.x / size.x).clamp(0.2, 0.8);
-        }
         if let Some(rect) = edge
             && let Some(to) = grip(ui, "above listeners", rect.with_max_y(rect.top() + 1.0))
         {
             self.listeners_height = Some(rect.bottom() - to.y);
         }
+        self.take_handed(ctx);
 
         if let Some(mut open) = self.dialog.take() {
-            let done = dialogs::show(ctx, &self.app, &mut open, &mut self.android_serial, &mut self.close_anyway);
+            let done = dialogs::show(ctx, &self.app, &mut open, &self.devices, &mut self.close_anyway);
             if !done {
                 self.dialog = Some(open);
             }
@@ -697,6 +873,7 @@ mod tests {
                 offer: Arc::default(),
                 android: Arc::new(Android::new(&home)),
                 android_text: Arc::default(),
+                handed: RefCell::default(),
             };
             let ctx = Context::default();
             theme::install(&ctx);
@@ -830,6 +1007,11 @@ mod tests {
         rig.gui.listeners_open = None;
         rig.gui.inside = false;
         rig.check("empty list", &mut wrong);
+        for (tool, _, name) in TOOLS {
+            rig.gui.tool = tool;
+            rig.check(&format!("empty {name}"), &mut wrong);
+        }
+        rig.gui.tool = Tool::Proxy;
 
         let web = Flow { kind: "https".into(), host: "api.example.com".into(), port: 443, ..Flow::default() };
         let path = "/v2/items/17/reviews?limit=20&include=author,photos&locale=en-GB";
@@ -850,11 +1032,33 @@ mod tests {
         for (name, id) in [("web flow", post), ("failed flow", failed), ("stream", stream)] {
             rig.gui.select(id);
             rig.gui.inside = true;
-            for tab in [Tab::Decoded, Tab::Resend, Tab::Wireshark] {
-                rig.gui.detail.tab = tab;
+            for view in [Show::Pretty, Show::Raw, Show::Hex, Show::Decoded] {
+                rig.gui.detail.view_as(view);
                 rig.check(name, &mut wrong);
             }
         }
+        rig.gui.detail.view_as(Show::Pretty);
+        // Each tool with something in it.
+        let target = send::target("https://api.example.com").unwrap();
+        rig.gui.repeater.example();
+        rig.gui.repeater.add(&target, request.clone().into_bytes());
+        rig.gui.tool = Tool::Repeater;
+        rig.check("repeater", &mut wrong);
+        rig.gui.intruder.add(&target, request.clone().into_bytes());
+        rig.gui.tool = Tool::Intruder;
+        rig.check("intruder setup", &mut wrong);
+        rig.gui.intruder.example();
+        rig.check("intruder results", &mut wrong);
+        rig.gui.decoder.add(b"eyJhIjoxfQ==".to_vec());
+        rig.gui.tool = Tool::Decoder;
+        rig.check("decoder", &mut wrong);
+        rig.gui.comparer.example();
+        rig.gui.tool = Tool::Comparer;
+        rig.check("comparer", &mut wrong);
+        rig.gui.give(Tool::Repeater, post);
+        rig.settle();
+        assert_eq!(rig.gui.tool, Tool::Repeater, "what is handed over opens its tool");
+        rig.gui.tool = Tool::Proxy;
         let rest = [Dialog::Certificate, Dialog::Android, Dialog::Help, Dialog::Browser(Offer::example())];
         for dialog in rest.into_iter().chain(Form::each().map(Dialog::Listener)) {
             rig.gui.dialog = Some(dialog);

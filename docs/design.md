@@ -7,9 +7,10 @@ strong colour only where it warns you of something.
 
 1. **Orange means "waiting for you".** Held requests and messages, and nothing else. When holding is on, the line
    under the toolbar turns orange, so you never wonder why an app hangs.
-2. **Colour carries meaning, never decoration.** Teal is what you can act on or have chosen. Green, blue, yellow and red
-   are results. Magenta, which charts use for notes, marks requests that change something (POST, PUT, PATCH).
-   Colour is never the only sign: there is always a word, a number or an icon with it.
+2. **Colour helps you find your place.** Each tool has its own: Proxy teal, Repeater blue, Intruder yellow, Decoder
+   magenta, Comparer green. In traffic, header names, methods, statuses and values are told apart by colour. Teal is
+   what you can act on or have chosen. Green, blue, yellow and red are also results. Colour is never the only sign:
+   there is always a word, a number or an icon with it.
 3. **Captured bytes are monospace; our own words are not.** You can always tell which is which.
 4. **Nothing moves unless something happened.** Then it moves for 120 to 250 ms and stops. No frame is drawn while
    the window is idle, apart from a blinking text cursor or a spinner.
@@ -48,8 +49,8 @@ things that float (menus, dialogs, notices) cast one.
 
 | Window width | Layout |
 |---|---|
-| 1240 and up | Flows and details side by side, toolbar with words |
-| 1000 to 1240 | Side by side, toolbar with icons |
+| 1380 and up | Flows above the chosen one, its request beside its response. Toolbar buttons have words |
+| 1000 to 1380 | The same, with icons for the buttons at the top right |
 | below 1000 | One at a time: a flow opens over the list, Esc goes back. The toolbar folds into a menu |
 
 Widths are in points, so a 1920 pixel screen at 2x counts as 960. Table columns leave in this order when there is no

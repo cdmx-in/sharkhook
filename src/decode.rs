@@ -204,6 +204,25 @@ fn http(title: &str, data: Vec<u8>, flow: &Flow, is_response: bool) -> Vec<Part>
     parts
 }
 
+/// A message as it reads: the head as sent, and the body with chunking and compression taken off.
+pub fn unpacked(message: &[u8]) -> (&[u8], Vec<u8>) {
+    let mut at = 0;
+    while let Some(len) = head_end(&message[at..]) {
+        let head = Head(message[at..at + len].to_vec());
+        at += len;
+        // Interim responses (100 Continue) are followed by another head.
+        if (100..200).contains(&head.status()) && head.status() != 101 {
+            continue;
+        }
+        let mut body = message[at..].to_vec();
+        if head.has_token("transfer-encoding", "chunked") {
+            body = dechunk(&body);
+        }
+        return (&message[..at], decompress_all(&head.values("content-encoding").join(","), body, MAX_DECODED));
+    }
+    (message, Vec::new())
+}
+
 fn dechunk(mut data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     while let Some(nl) = data.iter().position(|&b| b == b'\n') {
@@ -287,7 +306,7 @@ fn guess(data: &[u8], content_type: &str) -> Vec<Node> {
     vec![Node::new(format!("{} bytes of binary data", data.len()), 0..data.len())]
 }
 
-fn pretty_json(s: &str) -> String {
+pub(crate) fn pretty_json(s: &str) -> String {
     let (mut out, mut depth, mut in_string, mut escaped) = (String::new(), 0usize, false, false);
     // The indent is capped so deeply nested input cannot blow up the output.
     let newline = |out: &mut String, depth: usize| {

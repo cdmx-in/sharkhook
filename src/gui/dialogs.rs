@@ -2,13 +2,17 @@
 
 #[cfg(windows)]
 use std::process::Command;
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
-use eframe::egui::{self, Align, Context, Layout, RichText, Ui};
+use eframe::egui::{self, Align, Context, Layout, RichText, Sense, Stroke, Ui, vec2};
 
 use super::{
     App,
     listeners::kind_icon,
-    theme::{colors, icon, mono, strong},
+    theme::{colors, icon, mono, strong, tint},
     widgets::{Look, Tone, button, callout, choice, dialog, enabled, field, soft, spinner},
 };
 use crate::{
@@ -16,7 +20,7 @@ use crate::{
     browser::{self, Offer},
     dns::plain,
     proxy::{Mode, forward_spec, listen_addr},
-    store::warn,
+    store::{changed, warn},
     transparent,
 };
 
@@ -275,68 +279,186 @@ fn certificate(ui: &mut Ui, app: &App) {
     );
 }
 
-fn android_device(ui: &mut Ui, app: &App, serial: &mut String, close_anyway: &mut bool) {
-    let serials = app.android.serials();
-    ui.label("Sends the web traffic of a phone or tablet here. Turn on USB debugging in its Developer options, then connect it.");
-    row(ui, "Serial number", "Only needed when several devices are connected.", serial, "Any device");
-    let wanted = Some(serial.trim().to_string()).filter(|s| !s.is_empty());
-    let http = app.proxy.http_addr();
-    let idle = serials.is_some();
-    ui.horizontal(|ui| {
-        let start = enabled(ui, idle && http.is_some(), Look::Primary, icon::START, "Start capturing");
-        let start =
-            start.on_disabled_hover_text(if idle { "Start the proxy first." } else { "Still working on the device." });
-        if start.clicked()
-            && let Some(at) = http
-        {
-            *close_anyway = false;
-            let certificate = app.proxy.ca.path.clone();
-            let stop = {
-                let _inside = app.runtime.enter();
-                android::told_to_stop()
-            };
-            match stop {
-                Ok(stop) => {
-                    let android = app.android.clone();
-                    app.runtime.spawn(async move {
-                        stop.await;
-                        if let Err(e) = android.stop() {
-                            warn(e);
-                        }
-                        std::process::exit(1);
-                    });
-                    app.adb(move |a| a.start(wanted.as_deref(), at, &certificate));
+/// What the last thing asked of a device said.
+#[derive(Clone, Default)]
+pub enum Said {
+    #[default]
+    Nothing,
+    Working,
+    Done(String),
+    Failed(String),
+}
+
+/// The connected devices, looked up away from the window.
+#[derive(Default)]
+struct List {
+    looking: bool,
+    at: Option<Instant>,
+    found: Option<Result<Vec<[String; 3]>, String>>,
+}
+
+#[derive(Default)]
+pub struct Devices(Arc<Mutex<List>>);
+
+impl Devices {
+    /// The list as last seen. It is looked up again every few seconds while someone asks.
+    fn get(&self, ctx: &Context) -> Option<Result<Vec<[String; 3]>, String>> {
+        const EVERY: Duration = Duration::from_secs(3);
+        let mut list = self.0.lock().unwrap();
+        // Tests show a fixed list: they must not start adb.
+        if cfg!(test) {
+            let one = |a: &str, b: &str, c: &str| [a.into(), b.into(), c.into()];
+            return Some(Ok(vec![
+                one("emulator-5554", "device", "sdk gphone64 x86 64"),
+                one("R58M12ABCDE0123456789", "unauthorized", ""),
+            ]));
+        }
+        if !list.looking && list.at.is_none_or(|at| at.elapsed() >= EVERY) {
+            list.looking = true;
+            let shared = self.0.clone();
+            std::thread::spawn(move || {
+                let found = android::devices().map_err(|e| e.to_string());
+                *shared.lock().unwrap() = List { looking: false, at: Some(Instant::now()), found: Some(found) };
+                changed();
+            });
+        }
+        ctx.request_repaint_after(EVERY);
+        list.found.clone()
+    }
+}
+
+/// Points the device here, and puts it back when the program is told to stop.
+fn capture(app: &App, serial: String, at: std::net::SocketAddr) {
+    let certificate = app.proxy.ca.path.clone();
+    let stop = {
+        let _inside = app.runtime.enter();
+        android::told_to_stop()
+    };
+    match stop {
+        Ok(stop) => {
+            let android = app.android.clone();
+            app.runtime.spawn(async move {
+                stop.await;
+                if let Err(e) = android.stop() {
+                    warn(e);
                 }
-                Err(e) => app.notices.say(
-                    "android",
-                    Tone::Bad,
-                    format!("SharkHook cannot watch for Ctrl+C, so it did not start: {e}"),
-                ),
-            }
-        } else if enabled(ui, idle, Look::Plain, icon::UNDO, "Undo")
-            .on_hover_text("Gives the device back the proxy it had")
-            .clicked()
-        {
-            app.adb(move |a| a.off(wanted.as_deref()));
+                std::process::exit(1);
+            });
+            app.adb(move |a| a.start(Some(&serial), at, &certificate));
         }
-        if !idle {
-            spinner(ui, 16.0);
-            soft(ui, "Talking to the device.");
-        }
-    });
+        Err(e) => app.notices.say(
+            "android",
+            Tone::Bad,
+            format!("SharkHook cannot watch for Ctrl+C, so it did not start: {e}"),
+        ),
+    }
+}
+
+fn android_device(ui: &mut Ui, app: &App, devices: &Devices, close_anyway: &mut bool) {
     let c = colors(ui);
-    if let Some(s) = serials.filter(|s| !s.is_empty()) {
-        let text =
-            format!("Capturing {}. Press Undo before you unplug it, or it stays without internet.", s.join(", "));
-        callout(ui, c.warn, icon::WARNING, &text);
+    let capturing = app.android.serials();
+    let idle = capturing.is_some();
+    let capturing = capturing.unwrap_or_default();
+    let http = app.proxy.http_addr();
+    soft(ui, "Records the web traffic of a phone or tablet over USB.");
+    ui.add_space(4.0);
+    match devices.get(ui.ctx()) {
+        None => {
+            ui.horizontal(|ui| {
+                spinner(ui, 16.0);
+                soft(ui, "Looking for devices.");
+            });
+        }
+        Some(Err(e)) => callout(ui, c.bad, icon::BAD, &e),
+        Some(Ok(all)) if all.is_empty() => callout(
+            ui,
+            c.info,
+            icon::INFO,
+            "No device found. Turn on USB debugging in its Developer options, then connect it. It shows up here by itself.",
+        ),
+        Some(Ok(all)) => {
+            for [serial, state, model] in all {
+                let on = capturing.contains(&serial);
+                let ready = state == "device";
+                let (color, words) = match state.as_str() {
+                    _ if on => (c.accent, "Capturing now"),
+                    "device" => (c.good, "Ready"),
+                    "unauthorized" => (c.warn, "Unlock it and accept the USB debugging question"),
+                    _ => (c.warn, "Not ready"),
+                };
+                let frame = egui::Frame::new().fill(c.sunken).stroke(Stroke::new(1.0, tint(color, 0.45)));
+                frame.corner_radius(10).inner_margin(12.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 32.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 5.0, color);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if on {
+                                if enabled(ui, idle, Look::Danger, icon::STOP, "Stop")
+                                    .on_hover_text("Gives the device back the proxy it had")
+                                    .clicked()
+                                {
+                                    let serial = serial.clone();
+                                    app.adb(move |a| a.off(Some(&serial)));
+                                }
+                            } else {
+                                let can = idle && ready && http.is_some();
+                                let start = enabled(ui, can, Look::Primary, icon::START, "Capture");
+                                let why = if http.is_none() { "Start the proxy first." } else { words };
+                                if start.on_disabled_hover_text(why).clicked()
+                                    && let Some(at) = http
+                                {
+                                    *close_anyway = false;
+                                    capture(app, serial.clone(), at);
+                                }
+                                if ready
+                                    && enabled(ui, idle, Look::Quiet, icon::UNDO, "")
+                                        .on_hover_text("Undo what an earlier capture left on this device")
+                                        .clicked()
+                                {
+                                    let serial = serial.clone();
+                                    app.adb(move |a| a.off(Some(&serial)));
+                                }
+                            }
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                let name = if model.is_empty() { &serial } else { &model };
+                                ui.add(egui::Label::new(strong(name)).truncate());
+                                let below =
+                                    if model.is_empty() { words.into() } else { format!("{words}  ·  {serial}") };
+                                ui.add(egui::Label::new(RichText::new(below).size(12.5).color(color)).wrap());
+                            });
+                        });
+                    });
+                });
+            }
+        }
     }
     let said = app.android_text.lock().unwrap().clone();
-    if said.is_empty() {
-        callout(ui, c.info, icon::INFO, android::LIMITS);
-    } else {
-        egui::Frame::new().fill(c.sunken).corner_radius(8).inner_margin(12.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(said).selectable(true));
+    match &said {
+        Said::Nothing => {}
+        Said::Working => {
+            ui.horizontal(|ui| {
+                spinner(ui, 16.0);
+                soft(ui, "Talking to the device.");
+            });
+        }
+        Said::Done(text) => {
+            // The long notes have their own places below.
+            let below = [android::INSTALL, android::LIMITS, android::UNPLUG];
+            let short: Vec<&str> = text.split("\n\n").filter(|p| !below.contains(p)).collect();
+            callout(ui, c.good, icon::GOOD, &short.join("\n\n"));
+        }
+        Said::Failed(text) => callout(ui, c.bad, icon::BAD, text),
+    }
+    if !capturing.is_empty() {
+        let text = "Press Stop before you unplug the device, or it stays without internet. If that happened, \
+                    connect it again and press the undo button beside it.";
+        callout(ui, c.warn, icon::WARNING, text);
+    }
+    for (title, text) in [("How to read its HTTPS", android::INSTALL), ("What is not captured", android::LIMITS)] {
+        egui::CollapsingHeader::new(title).id_salt(title).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(c.soft)).wrap());
         });
     }
 }
@@ -347,8 +469,9 @@ fn help(ui: &mut Ui) {
         ("Page up, Page down", "Move a page at a time"),
         ("Home, End", "First and last flow"),
         ("Enter", "Look inside the chosen flow, in a narrow window"),
-        ("Ctrl+F", "Search"),
-        ("Ctrl+Enter", "Forward what is held, or send an edited request"),
+        ("Ctrl+F", "Search the flows"),
+        ("Ctrl+R, Ctrl+I", "Send the chosen flow to Repeater or Intruder"),
+        ("Ctrl+Enter", "Forward what is held, or send from Repeater"),
         ("Esc", "Close a dialog, go back, or clear the search"),
         ("Ctrl+Plus, Ctrl+Minus", "Make everything larger or smaller"),
         ("F1", "This page"),
@@ -387,14 +510,14 @@ fn browser(ui: &mut Ui, app: &App, offer: &Offer) -> bool {
 }
 
 /// Draws the open dialog. Returns true when it should go.
-pub fn show(ctx: &Context, app: &App, open: &mut Dialog, serial: &mut String, close_anyway: &mut bool) -> bool {
+pub fn show(ctx: &Context, app: &App, open: &mut Dialog, devices: &Devices, close_anyway: &mut bool) -> bool {
     let (done, close) = match open {
         Dialog::Listener(form) => dialog(ctx, "listener", icon::PLUS, "Add a listener", 480.0, |ui| form.show(ui, app)),
         Dialog::Certificate => {
             dialog(ctx, "certificate", icon::CERTIFICATE, "Certificate", 520.0, |ui| (certificate(ui, app), false).1)
         }
         Dialog::Android => dialog(ctx, "android", icon::ANDROID, "Android device", 580.0, |ui| {
-            android_device(ui, app, serial, close_anyway);
+            android_device(ui, app, devices, close_anyway);
             false
         }),
         Dialog::Browser(offer) => {

@@ -156,6 +156,93 @@ pub fn menu(response: &Response, width: f32, items: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// A menu item that says which key does the same.
+pub fn key_item(ui: &mut Ui, icon: &str, text: &str, key: &str) -> Response {
+    let response = item(ui, false, icon, text);
+    let at = pos2(response.rect.right() - 8.0, response.rect.center().y);
+    let c = colors(ui).soft;
+    ui.painter().text(at, Align2::RIGHT_CENTER, key, FontId::proportional(12.0), c);
+    response
+}
+
+/// A tool at the top of the window: its own colour, a tint while chosen and a line that grows under it.
+pub fn tool(ui: &mut Ui, chosen: bool, color: Color32, icon: &str, text: &str, count: usize) -> Response {
+    let c = colors(ui);
+    let words = if chosen { c.text } else { c.soft };
+    let mut name = job(color, icon, "", false);
+    if !text.is_empty() {
+        name.append(
+            text,
+            8.0,
+            TextFormat::simple(FontId::new(14.5, if chosen { bold() } else { egui::FontFamily::Proportional }), words),
+        );
+    }
+    let galley = ui.painter().layout_job(name);
+    let badge =
+        (count > 0).then(|| ui.painter().layout_no_wrap(count.min(999).to_string(), FontId::proportional(11.0), color));
+    let extra = badge.as_ref().map_or(0.0, |b| b.size().x + 16.0);
+    let size = vec2(galley.size().x + extra + 24.0, 36.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), chosen, text));
+    let t = ui.ctx().animate_bool_with_time(response.id, chosen, 0.18);
+    let hover = ui.ctx().animate_bool(response.id.with("hover"), response.hovered());
+    let fill = tint(color, t * 0.16).blend(tint(c.text, hover * 0.06));
+    ui.painter().rect_filled(rect.shrink2(vec2(0.0, 1.0)), 8, fill);
+    let half = (rect.width() / 2.0 - 10.0) * t;
+    let y = rect.bottom() - 1.0;
+    ui.painter().line_segment(
+        [pos2(rect.center().x - half, y), pos2(rect.center().x + half, y)],
+        Stroke::new(3.0, tint(color, t)),
+    );
+    focus_ring(ui, c, &response);
+    let at = pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
+    let end = at.x + galley.size().x;
+    ui.painter().galley(at, galley, words);
+    if let Some(badge) = badge {
+        let pill = Rect::from_min_size(pos2(end + 7.0, rect.center().y - 9.0), vec2(badge.size().x + 10.0, 18.0));
+        ui.painter().rect_filled(pill, 9, tint(color, 0.22));
+        ui.painter().galley(pill.center() - badge.size() / 2.0, badge, color);
+    }
+    response
+}
+
+/// Views of one thing, side by side in one box. Returns true when another was chosen.
+pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, chosen: &mut T, color: Color32, views: &[(T, &str)]) -> bool {
+    let c = colors(ui);
+    let mut changed = false;
+    let font = FontId::proportional(12.5);
+    let galleys: Vec<_> = views.iter().map(|v| ui.painter().layout_no_wrap(v.1.into(), font.clone(), c.text)).collect();
+    let width: f32 = galleys.iter().map(|g| g.size().x + 18.0).sum::<f32>() + 4.0;
+    let (all, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+    ui.painter().rect(all, 7, c.sunken, Stroke::new(1.0, c.line), StrokeKind::Inside);
+    let mut x = all.left() + 2.0;
+    for ((value, name), galley) in views.iter().zip(galleys) {
+        let rect = Rect::from_min_size(pos2(x, all.top() + 2.0), vec2(galley.size().x + 18.0, 22.0));
+        x = rect.right();
+        let response = ui.interact(rect, ui.id().with(("view", *name, all.left() as i32)), Sense::click());
+        let on = chosen == value;
+        response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, *name));
+        let t = ui.ctx().animate_bool(response.id, on);
+        let hover = ui.ctx().animate_bool(response.id.with("hover"), response.hovered());
+        ui.painter().rect_filled(rect, 5, tint(color, t * 0.24).blend(tint(c.text, hover * 0.06)));
+        focus_ring(ui, c, &response);
+        let ink = if on { color } else { c.soft };
+        ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
+        if response.clicked() && !on {
+            *chosen = *value;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The name of a pane, with its colour beside it.
+pub fn heading(ui: &mut Ui, color: Color32, text: &str) {
+    let (mark, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
+    ui.painter().rect_filled(mark, 2, color);
+    ui.add(egui::Label::new(strong(text).size(13.0)).truncate());
+}
+
 pub fn item(ui: &mut Ui, chosen: bool, icon: &str, text: &str) -> Response {
     let c = colors(ui);
     let mut words = job(if chosen { c.accent } else { c.text }, icon, text, chosen);

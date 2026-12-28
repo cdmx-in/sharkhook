@@ -7,12 +7,15 @@ use eframe::egui::{self, Align2, FontId, Id, Margin, RichText, ScrollArea, Sense
 
 use super::{
     App,
-    detail::{Share, editable, editor, hex, split, wire_bytes},
+    detail::{Share, editor, hex, split},
     table::thousands,
     theme::{colors, icon, tint, title},
     widgets::{Look, button, callout, cell, enabled, soft, switch, tab},
 };
-use crate::proto;
+use crate::{
+    proto,
+    send::{editable, wire_bytes},
+};
 
 /// How much of a message the hex editor shows at once.
 const PAGE: usize = 4096;

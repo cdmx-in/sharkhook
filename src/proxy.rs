@@ -479,7 +479,7 @@ impl Proxy {
     }
 
     /// Connects, including the TLS handshake, within 10 seconds.
-    async fn connect(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<Connected> {
+    pub(crate) async fn connect(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<Connected> {
         timeout(Duration::from_secs(10), self.dial(t, alpn))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection timed out"))?
