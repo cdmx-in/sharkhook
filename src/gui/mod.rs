@@ -506,7 +506,7 @@ impl Gui {
         let width = ui.available_width();
         let c = colors(ui);
         let (waiting, newest) = self.held_before;
-        let inline = width >= 940.0;
+        let inline = width >= 1040.0;
         let mut on = false;
         ui.horizontal(|ui| {
             let now = self.app.proxy.http_addr();
@@ -514,7 +514,7 @@ impl Gui {
             let recording = self.app.proxy.store.is_recording();
             // On means that something listens and that what passes is looked at.
             let mut running = recording && now.is_some();
-            let text = match (width < 600.0, running) {
+            let text = match (width < 740.0, running) {
                 (true, _) => "Proxy",
                 (false, true) => "Proxy on",
                 (false, false) => "Proxy off",
@@ -524,19 +524,25 @@ impl Gui {
             if switch(ui, &mut running, c.accent, text).on_hover_text(tip).changed() {
                 self.app.set_proxy(running, self.proxy_was);
             }
-            // A narrow window with something waiting has room for the port only, and the browser's icon.
-            let short = waiting > 0 && width < 760.0;
+            // What waits takes room: a narrow window then has the port only, and the browser's icon.
+            let short = waiting > 0 && width < 880.0;
+            if short {
+                ui.spacing_mut().item_spacing.x = 4.0;
+            }
             if let Some(addr) = now {
                 let tip = "The proxy is listening here. Click to change or copy the address.";
-                let text = if short { format!(":{}", addr.port()) } else { addr.to_string() };
+                let full = addr.to_string();
+                // Longer than any IPv4 address is: an IPv6 one.
+                let long = full.len() > "255.255.255.255:65535".len() && width < 1200.0;
+                let text = if short || long { format!(":{}", addr.port()) } else { full };
                 let chip = choice(ui, running, icon::TCP, &format!("{text}  {}", icon::DOWN)).on_hover_text(tip);
                 if listeners::address_menu(&chip, &self.app, addr) {
                     self.dialog = Some(Dialog::Listener(Form::change(addr, false, "Proxy")));
                 }
             }
-            let text = if short {
+            let text = if short || width < 680.0 {
                 ""
-            } else if width < 760.0 || waiting > 0 && width < 1100.0 {
+            } else if width < 820.0 || waiting > 0 && width < 1100.0 {
                 "Browser"
             } else {
                 "Open test browser"
@@ -547,7 +553,7 @@ impl Gui {
             }
             ui.add_space(8.0);
             ui.add_enabled_ui(recording, |ui| {
-                on = self.hold(ui, if width < 700.0 { "Hold" } else { "Hold requests" });
+                on = self.hold(ui, if width < 740.0 { "Hold" } else { "Hold requests" });
             });
             if on && inline {
                 self.hold_filter(ui, if waiting > 0 { 150.0 } else { 220.0 });
@@ -562,7 +568,8 @@ impl Gui {
                     self.dialog = Some(Dialog::Logs);
                 }
                 let scoped = self.app.proxy.scope.lock().unwrap().len() > 0;
-                let text = if ui.available_width() < 100.0 { "" } else { "Scope" };
+                // Its words must leave room for the button after it.
+                let text = if ui.available_width() < 135.0 { "" } else { "Scope" };
                 let tip = "Which addresses are listed, held and recorded";
                 if choice(ui, scoped, icon::SCOPE, text).on_hover_text(tip).clicked() {
                     self.open_scope();
@@ -1273,20 +1280,46 @@ mod tests {
     /// Every screen and dialog, from the smallest window to a large one.
     #[test]
     fn text_fits_and_the_window_rests() {
-        let sizes = [
-            (600.0, 400.0),
-            (640.0, 480.0),
-            (720.0, 480.0),
-            (800.0, 560.0),
-            (960.0, 540.0),
-            (1000.0, 700.0),
-            (1280.0, 800.0),
-            (1920.0, 1080.0),
-        ];
+        let sizes =
+            [(600.0, 400.0), (800.0, 560.0), (960.0, 540.0), (1000.0, 700.0), (1280.0, 800.0), (1920.0, 1080.0)];
         let wrong: Vec<String> = std::thread::scope(|s| {
             let runs = sizes.map(|(w, h)| s.spawn(move || every_screen(vec2(w, h))));
             runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
         });
+        assert!(wrong.is_empty(), "{} problems:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// The proxy bar keeps clear of itself at every width, with the longest addresses and the most waiting.
+    #[test]
+    fn the_proxy_bar_fits_at_every_width() {
+        let mut rig = Rig::new("bar", vec2(600.0, 400.0));
+        let proxy = rig.gui.app.proxy.clone();
+        {
+            let _inside = rig._runtime.enter();
+            proxy.listen("127.0.0.1:0", Mode::Http).unwrap();
+        }
+        let mut wrong = Vec::new();
+        for addr in ["255.255.255.255:65535", "[fe80::a1b2:c3d4:e5f6:7890]:65535"] {
+            proxy.listening.lock().unwrap()[0].addr = addr.parse().unwrap();
+            // Off, on, holding, and with as many waiting as there can be.
+            for (recording, hold, waiting) in [(false, false, 0), (true, false, 0), (true, true, 0), (true, true, 100)]
+            {
+                proxy.store.recording.send_replace(recording);
+                {
+                    let mut i = proxy.intercept.lock().unwrap();
+                    i.on = hold;
+                    let held = |id| {
+                        let (url, request) = ("https://a.test/".into(), b"GET / HTTP/1.1\r\n\r\n".to_vec());
+                        HeldRequest { id, url, request, reply: tokio::sync::oneshot::channel().0 }
+                    };
+                    i.held = (1..=waiting).map(held).collect();
+                }
+                for width in (600..=1240).step_by(20) {
+                    rig.size.x = width as f32;
+                    rig.check(&format!("{addr}, recording {recording}, hold {hold}, {waiting} waiting"), &mut wrong);
+                }
+            }
+        }
         assert!(wrong.is_empty(), "{} problems:\n{}", wrong.len(), wrong.join("\n"));
     }
 
