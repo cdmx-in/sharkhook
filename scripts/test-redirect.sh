@@ -37,7 +37,7 @@ ip6tables -t nat -A OUTPUT -p tcp -m owner --uid-owner 65534 -j REDIRECT --to-po
 listed http://site.test/
 [ "$(app curl -s 'http://[fd00::9]/')" = hello ] || fail ipv6
 listed fd00::9
-# The certificate is written for its owner only; the app is another user.
+# The app is another user, and must be able to read the copy.
 install -m 644 "$SHARKHOOK_HOME/ca.pem" "$dir/ca.pem"
 chmod 755 "$dir"
 [ "$(app curl -s --cacert "$dir/ca.pem" --resolve site.test:443:10.9.9.9 https://site.test/index.html)" = hello ] ||

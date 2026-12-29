@@ -295,8 +295,8 @@ sharkhook run --transparent 8443
 sudo iptables -t nat -A OUTPUT -p tcp -m multiport --dports 80,443 -m owner --uid-owner APPUSER -j REDIRECT --to-ports 8443
 ```
 
-The certificate is written for you alone, and `APPUSER` must read it to trust it: put a copy where that user can,
-for example `install -m 644 ~/.sharkhook/ca.pem /tmp/sharkhook-ca.pem`.
+`APPUSER` has to trust the certificate, and `~/.sharkhook` is open to you alone: put a copy where that user can
+read it, for example `install -m 644 ~/.sharkhook/ca.pem /tmp/sharkhook-ca.pem`.
 
 SharkHook then sees where each connection was going, so names, `--resolver` and low ports are not needed, and any
 protocol works: leave out `-m multiport --dports 80,443` to capture all TCP. Repeat the command with `-D` instead of
