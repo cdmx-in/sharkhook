@@ -32,7 +32,7 @@ allow them (usually debug builds), and rooted devices or emulators with the cert
 
 pub const INSTALL: &str = "\
 To read HTTPS, install the certificate: sharkhook-ca.crt in the device's Download folder.
-- Android 11 and newer: Settings > Security & privacy > More security settings > Encryption & credentials > \
+- Android 11 and newer: Settings > Security & privacy > More security & privacy (or More security settings) > Encryption & credentials > \
 Install a certificate > CA certificate > Install anyway, then pick the file.
 - Android 7 to 10: Settings > Security > Encryption & credentials > Install from storage, then pick the file, \
 for use with VPN and apps.
