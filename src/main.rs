@@ -438,7 +438,10 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
                     Some(side @ ("client" | "server")) => out.write_all(&store::joined(&chunks, side == "client"))?,
                     Some(_) => return Err("--raw needs client or server after it".into()),
                     None => {
-                        writeln!(out, "{}", flow.summary())?;
+                        // The store has printed the line of a flow that was just made.
+                        if word != "resend" {
+                            writeln!(out, "{}", flow.summary())?;
+                        }
                         if store.is_cut(wanted) {
                             writeln!(
                                 out,

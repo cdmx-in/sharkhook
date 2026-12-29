@@ -645,7 +645,7 @@ impl Proxy {
     }
 
     async fn dial(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<Connected> {
-        let tcp = TcpStream::connect(&self.resolve(t).await?[..]).await?;
+        let tcp = connect_any(self.resolve(t).await?).await?;
         let (local, peer) = (tcp.local_addr()?, tcp.peer_addr()?);
         self.not_ourselves(local, peer, false)?;
         {
@@ -1345,9 +1345,47 @@ impl Proxy {
     }
 }
 
+/// Connects to the first of `addrs` that answers. Each next one is tried a quarter of a second after
+/// the one before, IPv6 and IPv4 in turn, so that addresses that lead nowhere (IPv6 on a network
+/// that drops it) cost that long and not the whole wait. As browsers do (RFC 8305).
+pub(crate) async fn connect_any(addrs: Vec<SocketAddr>) -> io::Result<TcpStream> {
+    let first = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (mut order, other): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6() == first);
+    for (i, at) in other.into_iter().enumerate() {
+        order.insert((2 * i + 1).min(order.len()), at);
+    }
+    let mut tries = tokio::task::JoinSet::new();
+    for (i, at) in order.into_iter().enumerate() {
+        tries.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250) * i as u32).await;
+            TcpStream::connect(at).await
+        });
+    }
+    let mut last = bad("no address found for that name");
+    while let Some(done) = tries.join_next().await {
+        match done {
+            Ok(Ok(tcp)) => return Ok(tcp),
+            Ok(Err(e)) => last = e,
+            Err(_) => {}
+        }
+    }
+    Err(last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 192.0.2.1 and 2001:db8::1 are addresses for documentation: nothing answers there.
+    #[tokio::test]
+    async fn an_address_that_leads_nowhere_does_not_stop_the_next() {
+        let here = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addrs =
+            vec!["[2001:db8::1]:9".parse().unwrap(), "192.0.2.1:9".parse().unwrap(), here.local_addr().unwrap()];
+        let tcp = timeout(Duration::from_secs(3), connect_any(addrs)).await.expect("in time").unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), here.local_addr().unwrap());
+        assert!(connect_any(vec![]).await.is_err());
+    }
 
     #[test]
     fn only_http1_is_read_as_http() {
