@@ -140,6 +140,17 @@ impl Scope {
         found || !wanted
     }
 
+    /// Whether its server is in scope, for a flow whose path is no longer the one that was asked for.
+    pub fn allows_server(&self, flow: &Flow) -> bool {
+        // Lines that ask count without their paths. Lines that leave out count where they leave out all of it.
+        let names = |p: &Pattern| {
+            (!p.out || matches!(p.path.as_str(), "" | "/"))
+                && Pattern { path: String::new(), ..p.clone() }.matches(flow)
+        };
+        let mut wanted = self.patterns.iter().filter(|p| !p.out).peekable();
+        !self.patterns.iter().any(|p| p.out && names(p)) && (wanted.peek().is_none() || wanted.any(names))
+    }
+
     /// Whether a line asks for it, and none leaves it out.
     pub fn names(&self, flow: &Flow) -> bool {
         self.patterns.iter().any(|p| !p.out) && self.allows(flow)
@@ -212,6 +223,16 @@ mod tests {
         ] {
             assert!(!scope.allows(&flow(url)), "{url}");
         }
+        // Whatever the path: for a flow that was moved.
+        for url in ["https://api.test/v1", "https://live.test/x", "http://localhost:8080/y"] {
+            assert!(scope.allows_server(&flow(url)), "{url}");
+        }
+        for url in ["http://api.test/v2/", "https://shop.test/", "http://localhost/"] {
+            assert!(!scope.allows_server(&flow(url)), "{url}");
+        }
+        scope.set("!https://a.test/");
+        assert!(!scope.allows_server(&flow("https://a.test/x")) && scope.allows_server(&flow("https://b.test/x")));
+
         // Leaving out a site leaves out the connections to it that were never read as HTTP.
         for line in ["!https://a.test", "!https://a.test/"] {
             scope.set(line);

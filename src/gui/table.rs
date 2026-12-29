@@ -174,15 +174,16 @@ impl Table {
         self.rows.clear();
         self.rows.extend(flows.iter().enumerate().filter_map(|(i, f)| {
             // One that a rule took out of scope was asked for inside it.
-            let fits = q.scope.as_ref().is_none_or(|s| s.allows(f) || f.note.contains(LEFT_SCOPE))
-                && q.kind.is_none_or(|k| f.kind == k || k == "ws" && f.is_websocket())
-                && q.result.is_none_or(|r| f.is_http() && f.status / 100 == r)
-                && (search.is_empty() || {
-                    text.clear();
-                    let _ = write!(text, "{} {} {} {} {}", f.id, f.status, f.method, f.url(), f.note);
-                    text.make_ascii_lowercase();
-                    text.contains(&search)
-                });
+            let fits =
+                q.scope.as_ref().is_none_or(|s| s.allows(f) || f.note.contains(LEFT_SCOPE) && s.allows_server(f))
+                    && q.kind.is_none_or(|k| f.kind == k || k == "ws" && f.is_websocket())
+                    && q.result.is_none_or(|r| f.is_http() && f.status / 100 == r)
+                    && (search.is_empty() || {
+                        text.clear();
+                        let _ = write!(text, "{} {} {} {} {}", f.id, f.status, f.method, f.url(), f.note);
+                        text.make_ascii_lowercase();
+                        text.contains(&search)
+                    });
             fits.then_some(i)
         }));
         let rows = &mut self.rows;

@@ -1323,6 +1323,31 @@ mod tests {
         assert!(wrong.is_empty(), "{} problems:\n{}", wrong.len(), wrong.join("\n"));
     }
 
+    /// What is half typed must not touch requests.
+    #[test]
+    fn typing_in_a_rule_switches_it_off() {
+        let mut rig = Rig::new("typing", vec2(1000.0, 700.0));
+        rig.gui.app.change_rules(vec![Rule { on: true, with: "X-A: 1".into(), ..Rule::default() }]);
+        rig.gui.dialog = Some(Dialog::Replace);
+        let mut all = Vec::new();
+        rig.settle().0.into_iter().for_each(|s| flatten(s.shape, s.clip_rect, &mut all));
+        let field = all.iter().find_map(|(s, _)| match s {
+            Shape::Text(t) if t.galley.text() == "Match, or nothing to add a header" => Some(t.visual_bounding_rect()),
+            _ => None,
+        });
+        let pos = field.expect("the field to match in").center();
+        let (button, modifiers) = (egui::PointerButton::Primary, Modifiers::NONE);
+        let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
+        rig.events = vec![egui::Event::PointerMoved(pos), press(true), press(false)];
+        rig.settle();
+        assert!(rig.gui.app.proxy.replace.lock().unwrap().rules()[0].on, "a click changes nothing");
+        rig.events = vec![egui::Event::Text("U".into())];
+        rig.settle();
+        let replace = rig.gui.app.proxy.replace.lock().unwrap();
+        assert!(replace.rules()[0].find == "U" && !replace.rules()[0].on, "{:?}", replace.rules());
+        assert!(replace.ready().is_empty());
+    }
+
     fn every_screen(size: egui::Vec2) -> Vec<String> {
         let mut wrong = Vec::new();
         let mut rig = Rig::new(&format!("layout{}", size.x), size);
@@ -1443,6 +1468,8 @@ mod tests {
             rig.check("dialog", &mut wrong);
         }
         rig.gui.dialog = None;
+        let problem = "The rules in replace.json could not be read: Permission denied (os error 13).";
+        rig.gui.app.proxy.replace.lock().unwrap().problem = Some(problem.into());
         // The rules two at a time, as a list of them may scroll: those made above, then the hints of empty ones.
         let mut lists: Vec<Vec<Rule>> =
             rig.gui.app.proxy.replace.lock().unwrap().rules().chunks(2).map(Vec::from).collect();

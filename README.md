@@ -119,7 +119,9 @@ flag makes this browser, and nothing else on your system, accept certificates fr
   expression, each rule with its own switch. Only while the proxy is on and only for what is in scope. A held request
   shows the result and the flow is marked `rewritten`. `Content-Length` is counted again; bodies over 8 MB, or
   compressed with anything but gzip and deflate, are left as they are. The request that opens a WebSocket is
-  rewritten like any other; the messages after it are not.
+  rewritten like any other; the messages after it are not. A new rule is off, and typing in one switches it off.
+  While a Body rule is on, an upload waits until it has all arrived (up to 8 MB), so one sent slowly in chunks
+  reaches the server later. Rules that take more than a few seconds are given up and the request goes as it was.
 - Requests and responses are text you can select across lines; the button above each copies all of it.
 - A WebSocket is marked **WS** or **WSS** and opens as a list of messages. Click one to read it, and again to close it.
   **Handshake** shows the request and the answer that opened the connection.

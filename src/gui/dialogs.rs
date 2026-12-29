@@ -796,16 +796,27 @@ fn examples(part: Part, regex: bool) -> (&'static str, &'static str) {
 fn replace(ui: &mut Ui, app: &App) -> bool {
     soft(
         ui,
-        "Requests are rewritten on the way to the server, by each rule in turn, while the proxy is on and only for \
-         what is in scope. Answers, WebSocket messages, Repeater and Intruder are left alone.",
+        "Rules rewrite requests, in turn, while the proxy is on and only for what is in scope. Answers, WebSocket \
+         messages, Repeater and Intruder are left alone. A new or edited rule is off until you switch it on.",
     );
     ui.add_space(4.0);
-    let before = app.proxy.replace.lock().unwrap().rules().to_vec();
+    let (before, problem) = {
+        let replace = app.proxy.replace.lock().unwrap();
+        (replace.rules().to_vec(), replace.problem.clone())
+    };
+    if let Some(problem) = problem {
+        let warn = colors(ui).warn;
+        callout(ui, warn, icon::WARNING, &format!("{problem} A change here replaces the file."));
+    }
+    // A body is read whole before it is rewritten.
+    if before.iter().any(|r| r.part == Part::Body) {
+        soft(ui, "A Body rule holds an upload until all of it has arrived (up to 8 MB).");
+    }
     let mut rules = before.clone();
     let mut gone = None;
     let c = colors(ui);
     // The rules scroll by themselves, so that the buttons under them stay in sight.
-    let room = (ui.ctx().content_rect().height() - ui.min_rect().height() - 202.0).max(200.0);
+    let room = (ui.ctx().content_rect().height() - ui.min_rect().height() - 214.0).max(200.0);
     let added = egui::Id::new("rule added");
     let list = ScrollArea::vertical().max_height(room).min_scrolled_height(room).auto_shrink([false, true]);
     list.show(ui, |ui| {
@@ -825,7 +836,9 @@ fn replace(ui: &mut Ui, app: &App) -> bool {
                     let (find, with) = examples(rule.part, rule.regex);
                     for (text, hint) in [(&mut rule.find, find), (&mut rule.with, with)] {
                         let edit = field(text, "", hint).font(egui::TextStyle::Monospace).char_limit(MAX_TEXT);
-                        ui.add(edit.desired_width(f32::INFINITY));
+                        if ui.add(edit.desired_width(f32::INFINITY)).changed() {
+                            rule.on = false;
+                        }
                     }
                     if let Err(problem) = rule.check() {
                         ui.label(RichText::new(problem).size(12.5).color(c.warn));

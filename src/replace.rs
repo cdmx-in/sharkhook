@@ -16,10 +16,15 @@ use std::{
 use flate2::{Compression, read, write};
 use regex_lite::{Regex, RegexBuilder};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
+use tokio::{
+    io::{AsyncBufRead, AsyncWrite, AsyncWriteExt},
+    sync::Semaphore,
+    time::timeout,
+};
 
 use crate::{
-    store::{private_file, warn},
+    ca,
+    store::warn,
     wire::{Body, Head, MAX_HEAD, chunk_size, framing, line, relay},
 };
 
@@ -33,8 +38,10 @@ const MAX_COMPILED: usize = 256 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 /// What one rule may make: a short match with a long replacement grows fast.
 const MAX_MADE: usize = 16 * 1024 * 1024;
-/// For all the matching in one request.
+/// For all the matching in one request. One search that runs on is not waited for much longer.
 const MAX_TIME: Duration = Duration::from_secs(2);
+/// A search cannot be stopped once begun, so only so many requests are rewritten at a time.
+static WORKERS: Semaphore = Semaphore::const_new(16);
 /// Headers that decide how the bytes after the head are read.
 const FRAMING: [&str; 3] = ["content-length", "transfer-encoding", "upgrade"];
 
@@ -43,11 +50,12 @@ pub const REWRITTEN: &str = "rewritten";
 /// The path now sent is not in scope, though the one the app asked for was.
 pub const LEFT_SCOPE: &str = "moved out of scope";
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub enum Part {
     Method,
     /// With the query.
     Path,
+    #[default]
     Header,
     Body,
 }
@@ -55,7 +63,8 @@ pub enum Part {
 pub const PARTS: [(Part, &str); 4] =
     [(Part::Method, "Method"), (Part::Path, "Path"), (Part::Header, "Header"), (Part::Body, "Body")];
 
-#[derive(Clone, PartialEq, Debug)]
+/// A new one is off: what is half typed must not touch requests.
+#[derive(Clone, PartialEq, Default, Debug)]
 pub struct Rule {
     pub on: bool,
     pub part: Part,
@@ -64,12 +73,6 @@ pub struct Rule {
     pub find: String,
     /// In a regex rule `$1` is the first group, and `$$` a dollar.
     pub with: String,
-}
-
-impl Default for Rule {
-    fn default() -> Rule {
-        Rule { on: true, part: Part::Header, regex: false, find: String::new(), with: String::new() }
-    }
 }
 
 impl Rule {
@@ -103,6 +106,8 @@ pub type Ready = Arc<[(usize, Rule, Regex)]>;
 pub struct Replace {
     rules: Vec<Rule>,
     ready: Ready,
+    /// Why the saved rules could not be read.
+    pub problem: Option<String>,
 }
 
 impl Replace {
@@ -121,11 +126,17 @@ impl Replace {
     }
 
     pub fn load(project: &Path) -> Replace {
-        let saved = fs::read_to_string(project.join(FILE)).unwrap_or_default();
+        let (saved, mut problem) = match fs::read_to_string(project.join(FILE)) {
+            Ok(saved) => (saved, None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), None),
+            Err(e) => (String::new(), Some(e.to_string())),
+        };
         let parsed: Value = serde_json::from_str(&saved).unwrap_or_default();
         if !saved.is_empty() && !parsed.is_array() {
-            warn(format!("the rules in {FILE} could not be read"));
+            problem = Some("it is not a list of rules".into());
         }
+        let problem = problem.map(|why| format!("The rules in {FILE} could not be read: {why}."));
+        problem.iter().for_each(warn);
         let rules = parsed.as_array().into_iter().flatten().take(MAX_RULES).filter_map(|rule| {
             let text = |key: &str| rule[key].as_str().map(str::to_string);
             Some(Rule {
@@ -136,7 +147,7 @@ impl Replace {
                 with: text("with")?,
             })
         });
-        let mut all = Replace::default();
+        let mut all = Replace { problem, ..Replace::default() };
         all.set(rules.collect());
         all
     }
@@ -150,8 +161,7 @@ impl Replace {
                 json!({"on": r.on, "in": part, "regex": r.regex, "find": r.find, "with": r.with})
             })
             .collect();
-        let text = Value::from(rules).to_string();
-        private_file().write(true).create(true).truncate(true).open(project.join(FILE))?.write_all(text.as_bytes())
+        ca::replace(&project.join(FILE), &Value::from(rules).to_string())
     }
 }
 
@@ -450,7 +460,7 @@ where
     let expects = |head: &[u8]| Head(head.to_vec()).has_token("expect", "100-continue");
     let waits = body != Body::None && expects(&head);
     let mut told = false;
-    let (mut whole, mut ahead, mut notes) = (None, Vec::new(), Vec::new());
+    let (mut whole, mut ahead, mut notes) = (None::<Whole>, Vec::new(), Vec::new());
     // After an upgrade the bytes are no longer a body.
     if !upgrade && rules.iter().any(|r| r.1.part == Part::Body) {
         match body {
@@ -474,15 +484,31 @@ where
     // The body may have been long in coming: the proxy may be off by now.
     let rules = if on() { rules } else { Arc::from([]) };
     let encoding = Head(head.clone()).values("content-encoding").join(",").to_ascii_lowercase();
-    // Away from the other connections: a slow expression holds up only this request.
-    let work = move || {
-        let until = Instant::now() + MAX_TIME;
-        let new = head_rules(&rules, &head, until, &mut notes);
-        let made = whole.as_ref().and_then(|b: &Whole| body_rules(&rules, &encoding, &b.data, until, &mut notes));
-        (head, new, whole, made, notes)
+    // Away from the other connections: a slow expression holds up only this request, and not for ever.
+    let data = whole.as_mut().map(|w| std::mem::take(&mut w.data));
+    let asked = head.clone();
+    let work = async {
+        let permit = WORKERS.acquire().await;
+        let rewrite = move || {
+            let _busy = permit;
+            let (until, mut notes) = (Instant::now() + MAX_TIME, Vec::new());
+            let new = head_rules(&rules, &asked, until, &mut notes);
+            let made = data.and_then(|data| body_rules(&rules, &encoding, &data, until, &mut notes));
+            (new, made, notes)
+        };
+        tokio::task::spawn_blocking(rewrite).await
     };
-    let (head, mut new, whole, mut made, mut notes) =
-        tokio::task::spawn_blocking(work).await.map_err(io::Error::other)?;
+    let (mut new, mut made) = match timeout(MAX_TIME + Duration::from_secs(1), work).await {
+        Ok(done) => {
+            let (new, made, more) = done.map_err(io::Error::other)?;
+            notes.extend(more);
+            (new, made)
+        }
+        Err(_) => {
+            notes.push("not rewritten: the rules took too long".into());
+            (head.clone(), None)
+        }
+    };
 
     let mut framed = body;
     if let (Some(made), Body::Len(_)) = (&made, body) {
@@ -539,7 +565,7 @@ mod tests {
     };
 
     fn rule(part: Part, regex: bool, find: &str, with: &str) -> Rule {
-        Rule { part, regex, find: find.into(), with: with.into(), ..Rule::default() }
+        Rule { on: true, part, regex, find: find.into(), with: with.into() }
     }
 
     /// A server that keeps each request as it read it, going by the framing as any server would.
@@ -860,6 +886,25 @@ mod tests {
         assert_eq!(text(&rig.proxy.store.request(flow.id).unwrap()), sent);
     }
 
+    /// One search can run for minutes. The request does not wait for it.
+    #[test]
+    fn a_search_that_runs_on_is_given_up() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut rig = Rig::new("slow").await;
+            let slow = rule(Part::Body, true, "x.{4000}y", "");
+            assert!(slow.check().is_ok());
+            rig.rules(vec![slow, rule(Part::Header, false, "", "X-Added: yes")]);
+            let body = "x".repeat(1 << 20);
+            let (request, sent) = rig.post("/slow", &format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+            let got = timeout(Duration::from_secs(20), rig.through(&request)).await.unwrap();
+            assert!(got == sent, "it goes as it came");
+            assert_eq!(rig.recorded().0, "not rewritten: the rules took too long");
+        });
+        // Not waiting for the search, which goes on.
+        runtime.shutdown_background();
+    }
+
     #[test]
     fn rules_are_kept_with_the_project() {
         let dir = std::env::temp_dir().join(format!("sharkhook-rules-{}", std::process::id()));
@@ -872,6 +917,12 @@ mod tests {
         ]);
         all.save(&dir).unwrap();
         let again = Replace::load(&dir);
+        assert!(again.problem.is_none() && !Rule::default().on);
+        // No file is no problem. One that cannot be read is said, and not taken for none.
+        fs::remove_file(dir.join(FILE)).unwrap();
+        assert!(Replace::load(&dir).problem.is_none());
+        fs::create_dir(dir.join(FILE)).unwrap();
+        assert!(Replace::load(&dir).problem.unwrap().contains(FILE));
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(again.rules(), all.rules());
         // Only what is on and can be used runs, under the number it is listed by.

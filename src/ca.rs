@@ -67,7 +67,7 @@ fn short_id(key: &KeyPair) -> String {
 }
 
 /// Written beside it and renamed over it, so that `path` never holds half a file. For this user only.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
+pub fn replace(path: &Path, text: &str) -> io::Result<()> {
     let new = path.with_extension("new");
     let _ = fs::remove_file(&new);
     let mut file = crate::store::private_file().write(true).create_new(true).open(&new)?;
