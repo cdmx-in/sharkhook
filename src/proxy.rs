@@ -999,6 +999,10 @@ impl Proxy {
     ) -> io::Result<bool> {
         let (mut body, odd) = framing(&head, None);
         let upgrade = !head.values("upgrade").is_empty();
+        let websocket = head.has_token("upgrade", "websocket");
+        // From here on: the switch may be flipped while the server is being reached.
+        let mut on = self.store.recording.subscribe();
+        let was = *on.borrow();
         let mut client_keeps = head.keeps_alive(false);
         let mut flow = Flow {
             kind: if target.tls { "https" } else { "http" }.into(),
@@ -1126,8 +1130,6 @@ impl Proxy {
             let down = response(&self.store, ur, w, &mut flow, &down_rec, odd && in_tunnel, &hear);
             // Off, nothing more is decrypted, and bytes missed would leave the messages after them unreadable. So a
             // WebSocket ends when the proxy is switched, either way, and the app opens it again.
-            let mut on = self.store.recording.subscribe();
-            let was = *on.borrow();
             let switched = async { drop(on.wait_for(|on| *on != was).await) };
             tokio::pin!(up, down);
             // The server may answer before the body has been sent (100 Continue, an early error).
@@ -1145,7 +1147,7 @@ impl Proxy {
                     keeps?;
                     Ok(false)
                 }
-                () = switched, if upgrade => Ok(false),
+                () = switched, if websocket => Ok(false),
             }
         }
         .await;
@@ -1557,6 +1559,47 @@ mod tests {
         drop(again);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(proxy.store.flows().is_empty() && !dir.join("index.tsv").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn switched_off_while_connecting_ends_a_websocket_but_not_a_download() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-switched-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), true));
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = server.local_addr().unwrap();
+        let ask = async |tls: bool, upgrade: &str| {
+            let (mut client, io) = tokio::io::duplex(4096);
+            let target = Target { host: at.ip().to_string(), port: at.port(), tls, ip: None };
+            let proxy = proxy.clone();
+            tokio::spawn(async move { proxy.serve(Box::new(io), Some(target), None).await });
+            let ask = format!("GET / HTTP/1.1\r\nHost: {at}\r\nUpgrade: {upgrade}\r\n\r\n");
+            client.write_all(ask.as_bytes()).await.unwrap();
+            (client, server.accept().await.unwrap().0)
+        };
+
+        // The server is slow to shake hands, and the proxy is switched off meanwhile.
+        let (mut client, peer) = ask(true, "websocket").await;
+        proxy.store.recording.send_replace(false);
+        let config = proxy.ca.server_config("127.0.0.1").unwrap();
+        let mut peer = tokio_rustls::TlsAcceptor::from(config).accept(peer).await.unwrap();
+        let _ = peer.write_all(b"HTTP/1.1 101 Go\r\nUpgrade: websocket\r\n\r\n").await;
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut got)).await.expect("it ends").unwrap();
+        assert!(proxy.store.flows().iter().all(|f| f.note.ends_with("closed")));
+
+        // An offer the server did not take up: an ordinary answer, which goes on.
+        proxy.store.recording.send_replace(true);
+        let (mut client, mut peer) = ask(false, "h2c").await;
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab").await.unwrap();
+        while !got.ends_with(b"ab") {
+            assert!(client.read_buf(&mut got).await.unwrap() > 0);
+        }
+        proxy.store.recording.send_replace(false);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        peer.write_all(b"cd").await.unwrap();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut got)).await.unwrap().unwrap();
+        assert!(got.ends_with(b"abcd"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

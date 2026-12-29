@@ -964,7 +964,8 @@ fn without_ranges(nodes: &mut [Node]) {
 fn websocket(data: &[u8], at: usize) -> Vec<Node> {
     let mut nodes = Vec::new();
     let (mut left, mut decoded) = (MAX_NODES, 0);
-    for m in websocket::one_side(data, at) {
+    // One more than is shown, to know that there is more.
+    for m in websocket::one_side(data, at, MAX_NODES + 1) {
         if left == 0 || decoded >= MAX_DECODED {
             nodes.push(Node::note("(more is not shown)"));
             break;
@@ -1176,6 +1177,8 @@ mod tests {
         assert_eq!(out.matches("\n  hello shark\n").count(), 2, "{out}");
         assert!(out.contains(", 23 decompressed, in 3 frames\n  hello shark, hello hook\n"), "{out}");
         assert!(out.contains("ping, 2 bytes\n  hi\n") && out.contains("not recorded.\n  cut\n"), "{out}");
+        let many = websocket(&b"\x81\0".repeat(MAX_NODES + 9), 0);
+        assert!(many.len() == MAX_NODES + 1 && many[MAX_NODES].label.contains("more is not shown"));
     }
 
     #[test]

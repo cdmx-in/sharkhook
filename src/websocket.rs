@@ -121,8 +121,9 @@ impl Side {
         Side { from_client, at, head, left, mask, turn, message: None, control: None, inflate }
     }
 
-    fn read(&mut self, mut data: &[u8], ms: u64, room: &mut usize, out: &mut Vec<Message>) {
-        loop {
+    /// Stops for good once `out` holds `most` messages.
+    fn read(&mut self, mut data: &[u8], ms: u64, room: &mut usize, most: usize, out: &mut Vec<Message>) {
+        while out.len() < most {
             let left = match self.left {
                 Some(left) => left,
                 None => {
@@ -232,7 +233,7 @@ impl Connection {
             return;
         }
         self.last = chunk.ms;
-        self.sides[side].read(&chunk.data, chunk.ms, &mut self.room, &mut self.messages);
+        self.sides[side].read(&chunk.data, chunk.ms, &mut self.room, MAX_MESSAGES + 1, &mut self.messages);
         self.is_full = self.messages.len() > MAX_MESSAGES;
         self.messages.truncate(MAX_MESSAGES);
     }
@@ -255,11 +256,13 @@ pub fn opening(mut chunks: Vec<Chunk>) -> Vec<Chunk> {
     chunks
 }
 
-/// The messages one side sent, whose first frame is at `at` in `data`.
-pub fn one_side(data: &[u8], at: usize) -> Vec<Message> {
+/// The first `most` messages one side sent, whose first frame is at `at` in `data`.
+pub fn one_side(data: &[u8], at: usize, most: usize) -> Vec<Message> {
     let (mut side, mut room, mut out) = (Side::new(false, at), MAX_EXPANDED, Vec::new());
-    side.read(&data[at..], 0, &mut room, &mut out);
-    side.finish(0, &mut room, &mut out);
+    side.read(&data[at..], 0, &mut room, most, &mut out);
+    if out.len() < most {
+        side.finish(0, &mut room, &mut out);
+    }
     out
 }
 
@@ -347,7 +350,7 @@ mod tests {
             let mut z = Compress::new(Compression::default(), false);
             all.extend(frame(0xc1, None, &deflate(&mut z, text.as_bytes(), FlushCompress::Finish)));
         }
-        let got: Vec<_> = one_side(&all, 0).into_iter().map(|m| String::from_utf8(m.data).unwrap()).collect();
+        let got: Vec<_> = one_side(&all, 0, 9).into_iter().map(|m| String::from_utf8(m.data).unwrap()).collect();
         assert_eq!(got, ["first", "second"]);
     }
 
@@ -378,18 +381,19 @@ mod tests {
         let mut z = Compress::new(Compression::default(), false);
         let text: String = (0..500).map(|n| format!("{n} sharks, ")).collect();
         let whole = frame(0xc1, None, &deflate(&mut z, text.as_bytes(), FlushCompress::Sync));
-        let cut = one_side(&whole[..whole.len() / 2], 0);
+        let cut = one_side(&whole[..whole.len() / 2], 0, 9);
         assert!(
             cut[0].problem == UNFINISHED && cut[0].data.starts_with(b"0 sharks, 1 sharks"),
             "{}",
             cut[0].data.len()
         );
-        assert_eq!(one_side(&frame(0xc1, None, &[0xff; 9]), 0)[0].problem, BROKEN);
+        assert_eq!(one_side(&frame(0xc1, None, &[0xff; 9]), 0, 9)[0].problem, BROKEN);
 
         // Millions of the smallest frames.
         let mut c = opened();
         (0..300).for_each(|_| c.read(&chunk(false, 1, &b"\x81\0".repeat(1000))));
         assert!(c.is_full && c.messages.len() == MAX_MESSAGES);
+        assert_eq!(one_side(&b"\xc1\0".repeat(1000), 0, 10).len(), 10);
     }
 
     #[test]
