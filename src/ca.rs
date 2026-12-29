@@ -104,6 +104,10 @@ impl Current {
                 (cert.pem(), cert.der().clone())
             }
         };
+        // Not a secret, unlike the key: a copy made for an app that runs as another user must be readable by
+        // it. 0.3.0 and 0.3.1 left it for its owner only, so this is set every time.
+        #[cfg(unix)]
+        let _ = fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o644));
         Ok(Current { issuer: Issuer::new(ca_params(&name), key), name, pem, der, cache: HashMap::new() })
     }
 }
@@ -296,6 +300,25 @@ mod tests {
         let ca = Ca::load_or_create(&dir).unwrap();
         assert_ne!(ca.pem(), pem);
         assert!(accepts(&ca.pem(), ca.server_config("a.test").unwrap()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `cp` keeps the mode, and the app that has to trust the certificate may be another user.
+    #[cfg(unix)]
+    #[test]
+    fn the_certificate_can_be_read_by_others_and_the_key_cannot() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("sharkhook-ca-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let modes = || ["ca.pem", "ca.key"].map(|f| fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777);
+        super::Ca::load_or_create(&dir).unwrap();
+        assert_eq!(modes(), [0o644, 0o600]);
+        // As 0.3.1 left it.
+        fs::set_permissions(dir.join("ca.pem"), fs::Permissions::from_mode(0o600)).unwrap();
+        let ca = super::Ca::load_or_create(&dir).unwrap();
+        assert_eq!(modes(), [0o644, 0o600]);
+        ca.renew().unwrap();
+        assert_eq!(modes(), [0o644, 0o600]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
