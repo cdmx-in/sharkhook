@@ -23,9 +23,11 @@ use crate::{decode, intruder::MARK};
 
 const FONT: f32 = 13.0;
 /// More of a body than this is not set out.
-const MOST: usize = 2 * 1024 * 1024;
-/// More of a message than this is not drawn: every letter of the text box is laid out.
-const SHOWN: usize = 512 * 1024;
+pub const MOST: usize = 2 * 1024 * 1024;
+/// More of a message than this is not drawn: every letter of the text box is laid out, and every selected row is
+/// made again on each frame.
+const SHOWN: usize = 256 * 1024;
+const LINES: usize = 20_000;
 
 /// What a line is, which decides its colours.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -282,24 +284,24 @@ pub enum Show {
     Decoded,
 }
 
-/// A message as text: unpacked with JSON indented, or as sent.
-pub fn set_out(message: &[u8], pretty: bool) -> String {
+/// A message as text: unpacked with JSON indented, or as sent. No more of it than `most` bytes.
+pub fn set_out(message: &[u8], pretty: bool, most: usize) -> String {
     let mut text = String::new();
     if pretty {
         let (head, body) = decode::unpacked(message);
-        text.push_str(&String::from_utf8_lossy(&head[..head.len().min(MOST)]));
-        match decode::text(&body[..body.len().min(MOST)]) {
+        text.push_str(&String::from_utf8_lossy(&head[..head.len().min(most)]));
+        match decode::text(&body[..body.len().min(most)]) {
             Some(body) if body.trim_start().starts_with(['{', '[']) => text.push_str(&decode::pretty_json(body)),
             Some(body) => text.push_str(body),
             None if body.is_empty() => {}
             None => text.push_str(&format!("({} bytes of binary data: see Hex)", body.len())),
         }
-        if body.len() > MOST {
+        if body.len() > most {
             text.push_str("\n(more is not shown)");
         }
     } else {
-        text.push_str(&String::from_utf8_lossy(&message[..message.len().min(MOST)]));
-        if message.len() > MOST {
+        text.push_str(&String::from_utf8_lossy(&message[..message.len().min(most)]));
+        if message.len() > most {
             text.push_str("\n(more is not shown)");
         }
     }
@@ -308,9 +310,9 @@ pub fn set_out(message: &[u8], pretty: bool) -> String {
 
 /// The text shown for a message. It is all of it unless it is very long; Copy takes all of it anyway.
 fn shown(message: &[u8], pretty: bool) -> String {
-    let mut text = set_out(message, pretty).replace("\r\n", "\n");
-    if text.len() > SHOWN {
-        let mut end = SHOWN;
+    let mut text = set_out(message, pretty, MOST).replace("\r\n", "\n");
+    let mut end = text.match_indices('\n').nth(LINES - 1).map_or(text.len(), |m| m.0).min(SHOWN);
+    if end < text.len() {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
@@ -385,7 +387,7 @@ impl Viewer {
                     ui.ctx().copy_text(match self.show {
                         Show::Hex => hex_text(message),
                         Show::Raw => String::from_utf8_lossy(message).into_owned(),
-                        _ => set_out(message, true),
+                        _ => set_out(message, true, usize::MAX),
                     });
                 }
             }
@@ -565,6 +567,7 @@ mod tests {
         assert!(shown(message, false).contains("\n7\n"));
         assert_eq!(shown(b"a\0b\rc\td", false), "a.b.c\td");
         assert!(shown(&vec![b'a'; SHOWN + 1], false).ends_with("Copy takes all of it)"));
+        assert_eq!(shown(&vec![b'\n'; LINES * 2], false).lines().count(), LINES + 1);
         assert_eq!(hex_text(b"Hi\0"), format!("00000000  {:<48} Hi.\n", "48 69 00 "));
         let (job, matching) = coloured("é: 1\nb: needle\nneedle", "NEEDLE", 100.0, super::super::theme::of(true));
         assert_eq!((job.text.as_str(), matching), ("é: 1\nb: needle\nneedle", vec![5, 15]));

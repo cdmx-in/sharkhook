@@ -235,7 +235,7 @@ pub struct Comparer {
 impl Comparer {
     /// Returns true when both sides have something.
     pub fn add(&mut self, name: String, message: &[u8]) -> bool {
-        self.texts[self.next] = message::set_out(message, true).replace("\r\n", "\n");
+        self.texts[self.next] = message::set_out(message, true, message::MOST).replace("\r\n", "\n");
         self.names[self.next] = name;
         self.next = 1 - self.next;
         self.texts.iter().all(|t| !t.is_empty())

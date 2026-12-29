@@ -347,9 +347,13 @@ impl Tree {
                 fields.show(ui, &part.nodes, salt);
             } else {
                 bytes.show(ui, |ui| {
-                    let corner = ui.max_rect().right_top();
-                    hex(ui, &part.data, fields.chosen.as_ref(), jump);
-                    let at = Rect::from_min_size(corner - vec2(44.0, 0.0), vec2(32.0, 32.0));
+                    // The button stands beside the bytes, not over them.
+                    let mut room = ui.available_rect_before_wrap();
+                    let at = Rect::from_min_size(room.right_top() - vec2(32.0, 0.0), vec2(32.0, 32.0));
+                    room.max.x = at.left() - 2.0;
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
+                        hex(ui, &part.data, fields.chosen.as_ref(), jump);
+                    });
                     ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
                         if button(ui, Look::Quiet, icon::COPY, "").on_hover_text("Copy all of these bytes").clicked() {
                             ui.ctx().copy_text(message::hex_text(&part.data));
