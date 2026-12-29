@@ -132,7 +132,7 @@ impl Server {
         let flow = flow(&store, args)?;
         let chunks = store.chunks(flow.id).map_err(|e| e.to_string())?;
         let mut out = format!("{UNTRUSTED}\n\n{}\n", flow.summary());
-        if matches!(flow.kind.as_str(), "http" | "https") {
+        if flow.is_http() && !flow.is_websocket() {
             for (title, from_client) in [("Request", true), ("Response", false)] {
                 let text = send::readable(&joined(&chunks, from_client));
                 out.push_str(&format!("\n== {title} ==\n{}\n", clip(&text)));
@@ -158,7 +158,7 @@ impl Server {
             if !matches!(flow.kind.as_str(), "http" | "https") {
                 return Err(format!("Flow {} is {}, and only HTTP requests can be sent", flow.id, flow.kind));
             }
-            let captured = joined(&store.chunks(flow.id).map_err(|e| e.to_string())?, true);
+            let captured = store.request(flow.id).map_err(|e| e.to_string())?;
             let target = url.unwrap_or_else(|| send::target_of(&flow));
             let (text, original) = match typed {
                 Some(text) => (text, Vec::new()),

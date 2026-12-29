@@ -666,7 +666,7 @@ impl Gui {
     fn request_of(&self, id: u64) -> Option<(crate::store::Flow, Vec<u8>)> {
         let store = &self.app.proxy.store;
         let flow = store.get(id)?;
-        Some((flow, joined(&store.chunks(id).ok()?, true)))
+        Some((flow, store.request(id).ok()?))
     }
 
     /// Hands a captured flow to a tool.
@@ -1005,6 +1005,20 @@ mod tests {
             id
         }
 
+        /// A WebSocket that is still open. The second is what its server writes with.
+        fn websocket(&self, server_says: &[&[u8]]) -> (u64, crate::store::Rec) {
+            let store = &self.gui.app.proxy.store;
+            let (id, client, server) = store.new_flow().unwrap();
+            client.write(b"GET /live HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\n\r\n").unwrap();
+            server.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n").unwrap();
+            let (kind, host, path) = ("https".into(), "a.test".into(), "/live".into());
+            let (method, note) = ("GET".into(), "WebSocket".into());
+            store.add(Flow { id, kind, host, port: 443, method, path, status: 101, note, ms: 0 });
+            client.write(b"\x81\x85\0\0\0\0hello").unwrap();
+            server_says.iter().for_each(|frame| server.write(frame).unwrap());
+            (id, server)
+        }
+
         /// Draws until everything has settled. Returns the last frame, and how long the window would then sleep.
         fn settle(&mut self) -> (Vec<ClippedShape>, Duration) {
             let mut last = None;
@@ -1144,6 +1158,72 @@ mod tests {
         assert_eq!(rig.copied.pop().as_deref(), Some("HTTP/1.1 200 OK\nContent-Length: 7\n\none\ntwo"));
     }
 
+    #[test]
+    fn websocket_messages_arrive_in_the_window_and_are_copied_whole() {
+        let mut rig = Rig::new("websocket", vec2(1280.0, 800.0));
+        let long = "shark ".repeat(100_000);
+        let frame = [b"\x81\x7f".as_slice(), &(long.len() as u64).to_be_bytes(), long.as_bytes()].concat();
+        let (id, server) = rig.websocket(&[&frame]);
+        rig.gui.select(id);
+        rig.settle();
+        server.write(b"\x81\x11{\"a\":[1,2],\"b\":").unwrap();
+        rig.settle();
+        assert_eq!(rig.gui.detail.socket.messages().len(), 2, "only its start is there");
+        server.write(b"3}").unwrap();
+        rig.settle();
+        let got: Vec<_> = rig.gui.detail.socket.messages().iter().map(|m| (m.from_client, m.data.len())).collect();
+        assert_eq!(got, [(true, 5), (false, long.len()), (false, 17)]);
+        let copy = |rig: &mut Rig, n, show| {
+            rig.gui.detail.socket.choose(n, show);
+            let (shapes, _) = rig.settle();
+            let mut all = Vec::new();
+            shapes.into_iter().for_each(|s| flatten(s.shape, s.clip_rect, &mut all));
+            // The button to the right of the choice of views.
+            let at = all.iter().rev().find_map(|(s, _)| match s {
+                Shape::Text(t) if t.galley.text() == icon::COPY => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            });
+            let pos = at.expect("a button to copy with");
+            let (button, modifiers) = (egui::PointerButton::Primary, Modifiers::NONE);
+            let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
+            rig.events = vec![egui::Event::PointerMoved(pos), press(true), press(false)];
+            rig.settle();
+            rig.copied.pop().unwrap()
+        };
+        assert!(copy(&mut rig, 1, Show::Raw) == long);
+        assert_eq!(copy(&mut rig, 2, Show::Pretty), "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": 3\n}");
+        assert!(copy(&mut rig, 0, Show::Hex).starts_with("00000000  68 65 6c 6c 6f "));
+        // The list becomes smaller when a message opens beside it, and the clicked one stays in sight, also when much
+        // has come since it was last small.
+        for n in 0..40 {
+            let text = format!("number {n}");
+            server.write(&[&[0x81, text.len() as u8], text.as_bytes()].concat()).unwrap();
+        }
+        rig.gui.detail.socket.close();
+        let text_at = |rig: &mut Rig, text: &str| {
+            let mut all = Vec::new();
+            rig.settle().0.into_iter().for_each(|s| flatten(s.shape, s.clip_rect, &mut all));
+            all.iter().find_map(|(s, clip)| match s {
+                Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.visual_bounding_rect().center()).filter(|at| clip.contains(*at))
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(text_at(&mut rig, "number 1"), None);
+        let pos = text_at(&mut rig, "number 36").expect("the list is at its end");
+        let (button, modifiers) = (egui::PointerButton::Primary, Modifiers::NONE);
+        let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
+        rig.events = vec![egui::Event::PointerMoved(pos), press(true), press(false)];
+        rig.settle();
+        assert!(text_at(&mut rig, "Text, 9 bytes").is_some() && text_at(&mut rig, "number 36").is_some());
+        // Another web request does not disturb it, and what goes to Repeater has no messages in it.
+        rig.flow(Flow { kind: "http".into(), status: 200, ..Flow::default() }, b"", b"");
+        rig.settle();
+        assert_eq!(rig.gui.detail.socket.messages().len(), 43);
+        assert!(rig.gui.request_of(id).unwrap().1.ends_with(b"websocket\r\n\r\n"));
+    }
+
     fn flatten(shape: Shape, clip: Rect, out: &mut Vec<(Shape, Rect)>) {
         match shape {
             Shape::Vec(all) => all.into_iter().for_each(|s| flatten(s, clip, out)),
@@ -1212,6 +1292,24 @@ mod tests {
                 rig.check(name, &mut wrong);
             }
         }
+        let text = [
+            b"\x81\x7e\x03\xe8".as_slice(),
+            &b"{\"price\": 101.25, \"note\": \"a longer text than fits\"} ".repeat(19)[..1000],
+        ];
+        let bad = b"\xc1\x05\xff\xff\xff\xff\xff";
+        let (live, _) =
+            rig.websocket(&[&text.concat(), b"\x89\x02hi", b"\x82\x04\x08\x96\x01\0", bad, b"\x88\x05\x03\xe8bye"]);
+        rig.gui.select(live);
+        rig.check("websocket", &mut wrong);
+        assert_eq!(rig.gui.detail.socket.messages().len(), 6);
+        for n in 0..6 {
+            for view in [Show::Pretty, Show::Raw, Show::Hex, Show::Decoded] {
+                rig.gui.detail.socket.choose(n, view);
+                rig.check(&format!("websocket message {n} {view:?}"), &mut wrong);
+            }
+        }
+        rig.gui.detail.socket.opening = true;
+        rig.check("websocket handshake", &mut wrong);
         rig.gui.detail.view_as(Show::Pretty);
         // Each tool with something in it.
         let target = send::target("https://api.example.com").unwrap();

@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
@@ -13,6 +13,8 @@ use std::{
 };
 
 use tokio::sync::watch;
+
+use crate::websocket;
 
 /// Bytes kept per flow. Traffic past this is still forwarded, and the flow is marked as cut.
 const MAX_KEPT: u64 = 16 * 1024 * 1024;
@@ -55,6 +57,20 @@ pub fn now_ms() -> u64 {
 impl Flow {
     pub fn is_http(&self) -> bool {
         self.kind == "http" || self.kind == "https"
+    }
+
+    /// Whether it went on as a WebSocket. `upgraded to` is noted for what went on as something else.
+    pub fn is_websocket(&self) -> bool {
+        self.is_http() && self.status == 101 && !self.note.contains("upgraded to ")
+    }
+
+    /// Adds a word to the note, once.
+    pub fn add_note(&mut self, word: &str) {
+        if self.note.is_empty() {
+            self.note = word.into();
+        } else if !self.note.split(", ").any(|w| w == word) {
+            self.note = format!("{}, {word}", self.note);
+        }
     }
 
     pub fn url(&self) -> String {
@@ -325,7 +341,7 @@ impl Store {
         if let Some(flow) = flows.iter_mut().rfind(|f| f.id == id)
             && !flow.note.split(", ").any(|w| w == word)
         {
-            flow.note = if flow.note.is_empty() { word.into() } else { format!("{}, {word}", flow.note) };
+            flow.add_note(word);
             self.save(flow);
             self.version.fetch_add(1, Ordering::Relaxed);
         }
@@ -371,7 +387,15 @@ impl Store {
     }
 
     pub fn chunks(&self, id: u64) -> io::Result<Vec<Chunk>> {
-        let bytes = fs::read(self.path(id, "cap"))?;
+        self.chunks_from(id, &mut 0, u64::MAX)
+    }
+
+    /// What was recorded from `at` on, up to about `most` bytes of the file, and moves `at` past it.
+    pub fn chunks_from(&self, id: u64, at: &mut u64, most: u64) -> io::Result<Vec<Chunk>> {
+        let mut file = fs::File::open(self.path(id, "cap"))?;
+        file.seek(SeekFrom::Start(*at))?;
+        let mut bytes = Vec::new();
+        file.take(most).read_to_end(&mut bytes)?;
         let mut rest = bytes.as_slice();
         let mut chunks = Vec::new();
         // A half-written record at the end (live flow, or a killed process) is left out.
@@ -382,7 +406,21 @@ impl Store {
             chunks.push(Chunk { from_client: rest[0] == 0, ms, data: data.to_vec() });
             rest = &rest[13 + n..];
         }
+        if chunks.is_empty() && bytes.len() as u64 == most {
+            // One record is larger than that.
+            return self.chunks_from(id, at, u64::MAX);
+        }
+        *at += (bytes.len() - rest.len()) as u64;
         Ok(chunks)
+    }
+
+    /// What the client asked, without the messages it sent once the connection was a WebSocket.
+    pub fn request(&self, id: u64) -> io::Result<Vec<u8>> {
+        let mut chunks = self.chunks(id)?;
+        if self.get(id).is_some_and(|f| f.is_websocket()) {
+            chunks = websocket::opening(chunks);
+        }
+        Ok(joined(&chunks, true))
     }
 }
 

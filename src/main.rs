@@ -23,6 +23,7 @@ mod scope;
 mod send;
 mod store;
 mod transparent;
+mod websocket;
 mod wire;
 
 use std::{
@@ -259,7 +260,7 @@ fn intrude(o: Options, runtime: &tokio::runtime::Runtime) -> Result<(), Box<dyn 
         if !matches!(flow.kind.as_str(), "http" | "https") {
             return Err(format!("Flow {id} is {}, and only HTTP requests can be sent", flow.kind).into());
         }
-        let captured = store::joined(&proxy.store.chunks(id)?, true);
+        let captured = proxy.store.request(id)?;
         let template = send::editable(&captured).ok_or("That request is not text, so it cannot be marked")?;
         (given.unwrap_or_else(|| send::target_of(&flow)), template, captured)
     };
@@ -415,7 +416,7 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
                 if word == "resend" {
                     let request = match &o.file {
                         Some(path) => std::fs::read(path)?,
-                        None => store::joined(&store.chunks(wanted)?, true),
+                        None => store.request(wanted)?,
                     };
                     wanted = runtime.block_on(proxy.resend(wanted, request))?;
                 }

@@ -44,7 +44,8 @@ fn pattern(line: &str) -> Option<Pattern> {
     let says_something = !host.is_empty() || !path.is_empty() || port.is_some() || !scheme.is_empty() || at == "*";
     (says_something && !line.contains(char::is_whitespace)).then(|| Pattern {
         out,
-        scheme: scheme.to_ascii_lowercase(),
+        // A WebSocket starts as a web request.
+        scheme: scheme.to_ascii_lowercase().replace("ws", "http"),
         host: host.to_ascii_lowercase(),
         port,
         path: path.to_string(),
@@ -190,9 +191,14 @@ mod tests {
         scope.set("!ads.test");
         assert!(scope.allows(&flow("https://api.test/")) && !scope.allows(&flow("https://ADS.test./x")));
 
-        scope.set("# mine\nhttps://API.test/v2/\n*.shop.test\nlocalhost:8080\n!*/v2/health");
-        for url in ["https://api.test/v2/items?x=1", "http://a.shop.test/", "http://localhost:8080/", "tls://api.test"]
-        {
+        scope.set("# mine\nhttps://API.test/v2/\n*.shop.test\nlocalhost:8080\nwss://live.test/\n!*/v2/health");
+        for url in [
+            "https://live.test/feed",
+            "https://api.test/v2/items?x=1",
+            "http://a.shop.test/",
+            "http://localhost:8080/",
+            "tls://api.test",
+        ] {
             assert!(scope.allows(&flow(url)), "{url}");
         }
         for url in [

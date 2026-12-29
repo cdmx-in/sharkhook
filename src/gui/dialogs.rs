@@ -576,6 +576,9 @@ fn logs(ui: &mut Ui, app: &App) -> bool {
             "For live analysis: every recorded flow is deleted when the window closes. Exports you saved stay."
         },
     );
+    if store.flows().iter().any(|f| f.is_websocket() && !f.note.ends_with("closed")) {
+        soft(ui, "After deleting, a WebSocket that is still open goes on unseen until the app opens a new one.");
+    }
     let (mut done, mut clear) = (false, false);
     footer(ui, |ui| {
         done = button(ui, Look::Primary, icon::CHECK, "Done").clicked();

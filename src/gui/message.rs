@@ -28,6 +28,7 @@ pub const MOST: usize = 2 * 1024 * 1024;
 /// made again on each frame.
 const SHOWN: usize = 256 * 1024;
 const LINES: usize = 20_000;
+const MORE: &str = "\n(more is not shown)";
 
 /// What a line is, which decides its colours.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -41,13 +42,13 @@ pub enum Kind {
     Plain,
 }
 
-/// What each line of a message is.
-pub fn kinds<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Kind> {
-    let (mut out, mut in_body, mut body, mut content_type) = (Vec::new(), false, None, String::new());
+/// What each line of a message is, or of a body alone.
+fn kinds<'a>(lines: impl Iterator<Item = &'a str>, mut in_body: bool) -> Vec<Kind> {
+    let (mut out, mut body, mut content_type) = (Vec::new(), None, String::new());
     for (i, line) in lines.enumerate() {
         let line = line.trim_end_matches(['\n', '\r']);
         out.push(match (i, in_body) {
-            (0, _) => Kind::Start,
+            (0, false) => Kind::Start,
             (_, false) if line.is_empty() => {
                 in_body = true;
                 Kind::Plain
@@ -256,7 +257,7 @@ pub fn highlight(ui: &Ui, text: &str, wrap: f32) -> Arc<Galley> {
     // Only what starts like a message is coloured as one.
     let http = text.lines().next().is_some_and(|l| l.contains(" HTTP/") || l.starts_with("HTTP/"));
     let marked = marks(text);
-    let mut kinds = if http { kinds(text.split_inclusive('\n')) } else { Vec::new() }.into_iter();
+    let mut kinds = if http { kinds(text.split_inclusive('\n'), false) } else { Vec::new() }.into_iter();
     let mut at = 0;
     for line in text.split_inclusive('\n') {
         let here: Vec<Range<usize>> = marked[marked.partition_point(|m| m.end <= at)..]
@@ -284,43 +285,45 @@ pub enum Show {
     Decoded,
 }
 
-/// A message as text: unpacked with JSON indented, or as sent. No more of it than `most` bytes.
+/// At most `most` bytes, and no half letter at the end.
+fn start(bytes: &[u8], most: usize) -> &[u8] {
+    let mut end = most.min(bytes.len());
+    while end < bytes.len() && end > most.saturating_sub(3) && bytes[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
+/// A message as text: unpacked with JSON indented, or as sent. No more than `most` bytes of it.
 pub fn set_out(message: &[u8], pretty: bool, most: usize) -> String {
-    let mut text = String::new();
-    if pretty {
-        let (head, body) = decode::unpacked(message);
-        text.push_str(&String::from_utf8_lossy(&head[..head.len().min(most)]));
-        let mut end = body.len().min(most);
-        // Not through the middle of a character, or text would pass for binary.
-        while end < body.len() && end > most.saturating_sub(3) && body[end] & 0xc0 == 0x80 {
-            end -= 1;
-        }
-        match decode::text(&body[..end]) {
-            Some(body) if body.trim_start().starts_with(['{', '[']) => text.push_str(&decode::pretty_json(body)),
-            Some(body) => text.push_str(body),
-            None if body.is_empty() => {}
-            None => text.push_str(&format!("({} bytes of binary data: see Hex)", body.len())),
-        }
-        if body.len() > most {
-            text.push_str("\n(more is not shown)");
-        }
-    } else {
-        text.push_str(&String::from_utf8_lossy(&message[..message.len().min(most)]));
-        if message.len() > most {
-            text.push_str("\n(more is not shown)");
-        }
+    if !pretty {
+        let more = if message.len() > most { MORE } else { "" };
+        return String::from_utf8_lossy(start(message, most)).into_owned() + more;
+    }
+    let (head, body) = decode::unpacked(message);
+    String::from_utf8_lossy(start(head, most)).into_owned() + &body_text(&body, false, most)
+}
+
+/// A body with JSON indented. Control characters make it binary, unless its sender says that it is text.
+fn body_text(body: &[u8], is_text: bool, most: usize) -> String {
+    let part = start(body, most);
+    let mut text = match decode::text(part).or_else(|| std::str::from_utf8(part).ok().filter(|_| is_text)) {
+        Some(part) if part.trim_start().starts_with(['{', '[']) => decode::pretty_json(part),
+        Some(part) => part.to_string(),
+        None => return format!("({} bytes of binary data: see Hex)", body.len()),
+    };
+    if part.len() < body.len() {
+        text.push_str(MORE);
     }
     text
 }
 
 /// The text shown for a message. It is all of it unless it is very long; Copy takes all of it anyway.
-fn shown(message: &[u8], pretty: bool) -> String {
-    let mut text = set_out(message, pretty, MOST).replace("\r\n", "\n");
-    let mut end = text.match_indices('\n').nth(LINES - 1).map_or(text.len(), |m| m.0).min(SHOWN);
+fn shown(mut text: String) -> String {
+    text = text.replace("\r\n", "\n");
+    let end = text.match_indices('\n').nth(LINES - 1).map_or(text.len(), |m| m.0).min(SHOWN);
     if end < text.len() {
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = start(text.as_bytes(), end).len();
         text.truncate(end);
         text.push_str("\n(more is not shown: Copy takes all of it)");
     }
@@ -353,6 +356,8 @@ struct Made {
 #[derive(Default)]
 pub struct Viewer {
     pub show: Show,
+    /// Set for a message of a WebSocket, which has no head: its number, and whether it was sent as text.
+    pub bare: Option<(u64, bool)>,
     search: String,
     /// The match Enter goes to.
     next: usize,
@@ -362,6 +367,13 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    fn set_out(&self, message: &[u8], most: usize) -> String {
+        match (self.show == Show::Pretty, self.bare) {
+            (true, Some((_, is_text))) => body_text(message, is_text, most),
+            (pretty, _) => set_out(message, pretty, most),
+        }
+    }
+
     /// Draws the message with its name and the choice of views. `decoded` draws the fourth view, where there is one.
     pub fn show(
         &mut self,
@@ -391,8 +403,7 @@ impl Viewer {
                 if button(ui, Look::Quiet, icon::COPY, "").on_hover_text(tip).clicked() {
                     ui.ctx().copy_text(match self.show {
                         Show::Hex => hex_text(message),
-                        Show::Raw => String::from_utf8_lossy(message).into_owned(),
-                        _ => set_out(message, true, usize::MAX),
+                        _ => self.set_out(message, usize::MAX),
                     });
                 }
             }
@@ -430,12 +441,16 @@ impl Viewer {
                 return;
             }
             let mut hasher = DefaultHasher::new();
-            // All of it: two answers may differ only in the middle.
-            message.hash(&mut hasher);
+            match self.bare {
+                // It can be very large, and does not change.
+                Some(number) => (number, message.len()).hash(&mut hasher),
+                // All of it: two answers may differ only in the middle.
+                None => message.hash(&mut hasher),
+            }
             (self.show == Show::Pretty).hash(&mut hasher);
             let key = hasher.finish();
             if self.made.as_ref().is_none_or(|m| m.key != key) {
-                let text = shown(message, self.show == Show::Pretty);
+                let text = shown(self.set_out(message, MOST));
                 self.made = Some(Made { key, text, galley: None, drawn: Default::default(), matching: Vec::new() });
             }
             self.text(ui, jump);
@@ -453,7 +468,7 @@ impl Viewer {
         }
         let lines = made.text.split('\n').count();
         let gutter = 14.0 + 8.0 * lines.to_string().len() as f32;
-        let search = &self.search;
+        let (search, bare) = (&self.search, self.bare.is_some());
         let mut area = ScrollArea::vertical().id_salt("text").auto_shrink(false);
         if let (Some(n), Some(galley)) = (jump, &made.galley)
             && !made.matching.is_empty()
@@ -470,7 +485,7 @@ impl Viewer {
                     if let Some(galley) = made.galley.as_ref().filter(|_| made.drawn == drawn) {
                         return galley.clone();
                     }
-                    let (job, matching) = coloured(&made.text, search, wrap, c);
+                    let (job, matching) = coloured(&made.text, bare, search, wrap, c);
                     let galley = ui.painter().layout_job(job);
                     (made.galley, made.drawn, made.matching) = (Some(galley.clone()), drawn, matching);
                     galley
@@ -517,11 +532,11 @@ impl Viewer {
 }
 
 /// The text with its colours, and the places, counted in characters, where lines that match the search begin.
-fn coloured(text: &str, search: &str, wrap: f32, c: &Colors) -> (LayoutJob, Vec<usize>) {
+fn coloured(text: &str, bare: bool, search: &str, wrap: f32, c: &Colors) -> (LayoutJob, Vec<usize>) {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     let (mut matching, mut at) = (Vec::new(), 0);
-    for (i, (line, kind)) in text.split('\n').zip(kinds(text.split('\n'))).enumerate() {
+    for (i, (line, kind)) in text.split('\n').zip(kinds(text.split('\n'), bare)).enumerate() {
         if i > 0 {
             job.append("\n", 0.0, TextFormat::simple(FontId::monospace(FONT), c.text));
             at += 1;
@@ -552,7 +567,8 @@ mod tests {
     #[test]
     fn lines_are_known_for_what_they_are() {
         let text = "POST /a?b=1 HTTP/1.1\nContent-Type: application/json\n\n{\"a\":1}";
-        assert_eq!(kinds(text.split('\n')), [Kind::Start, Kind::Header, Kind::Plain, Kind::Json]);
+        assert_eq!(kinds(text.split('\n'), false), [Kind::Start, Kind::Header, Kind::Plain, Kind::Json]);
+        assert_eq!(kinds(["{", "  \"a\": 1"].into_iter(), true), [Kind::Json; 2]);
         let c = super::super::theme::of(true);
         // Every span lies on whole characters, whatever the line holds.
         for line in ["\"é\\", "GET /?é=ü&= HTTP/1.1", "HTTP/1.1 200 OK", "<a href=\"é>", "é: ü", "=&="] {
@@ -568,6 +584,7 @@ mod tests {
     #[test]
     fn a_body_is_unpacked_and_set_out() {
         let message = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n";
+        let shown = |message: &[u8], pretty| shown(set_out(message, pretty, MOST));
         assert_eq!(shown(message, true), "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n{\n  \"a\": 1\n}");
         assert!(shown(message, false).contains("\n7\n"));
         assert_eq!(shown(b"a\0b\rc\td", false), "a.b.c\td");
@@ -575,8 +592,13 @@ mod tests {
         assert_eq!(shown(&vec![b'\n'; LINES * 2], false).lines().count(), LINES + 1);
         let long = format!("HTTP/1.1 200 OK\r\n\r\na{}", "é".repeat(MOST / 2));
         assert!(!set_out(long.as_bytes(), true, MOST).contains("binary"), "cut inside a character");
+        // A text with a control character is still text when its sender says so, and is not cut inside a letter.
+        assert_eq!(body_text(b"a\0", true, MOST), "a\0");
+        assert!(body_text(b"a\0", false, MOST).contains("binary"));
+        assert_eq!(body_text("aé".as_bytes(), true, 2), format!("a{MORE}"));
         assert_eq!(hex_text(b"Hi\0"), format!("00000000  {:<48} Hi.\n", "48 69 00 "));
-        let (job, matching) = coloured("é: 1\nb: needle\nneedle", "NEEDLE", 100.0, super::super::theme::of(true));
+        let (job, matching) =
+            coloured("é: 1\nb: needle\nneedle", false, "NEEDLE", 100.0, super::super::theme::of(true));
         assert_eq!((job.text.as_str(), matching), ("é: 1\nb: needle\nneedle", vec![5, 15]));
     }
 }

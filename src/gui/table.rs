@@ -18,7 +18,7 @@ use crate::{
 };
 
 const ROW: f32 = 28.0;
-const KINDS: [&str; 5] = ["http", "https", "tcp", "tls", "udp"];
+const KINDS: [&str; 6] = ["http", "https", "ws", "tcp", "tls", "udp"];
 const RESULTS: [(u16, &str); 5] =
     [(2, "Success (2xx)"), (3, "Redirect (3xx)"), (4, "Refused (4xx)"), (5, "Server error (5xx)"), (0, "No answer")];
 
@@ -173,7 +173,7 @@ impl Table {
         self.rows.clear();
         self.rows.extend(flows.iter().enumerate().filter_map(|(i, f)| {
             let fits = q.scope.as_ref().is_none_or(|s| s.allows(f))
-                && q.kind.is_none_or(|k| f.kind == k)
+                && q.kind.is_none_or(|k| f.kind == k || k == "ws" && f.is_websocket())
                 && q.result.is_none_or(|r| f.is_http() && f.status / 100 == r)
                 && (search.is_empty() || {
                     text.clear();
@@ -279,7 +279,8 @@ impl Table {
                     *chosen = None;
                 }
                 for k in KINDS {
-                    if item(ui, *chosen == Some(k), kind_icon(k), &k.to_uppercase()).clicked() {
+                    let name = if k == "ws" { "WebSocket" } else { &k.to_uppercase() };
+                    if item(ui, *chosen == Some(k), kind_icon(k), name).clicked() {
                         *chosen = Some(k);
                     }
                 }
@@ -429,7 +430,12 @@ impl Table {
                     cut |= cell(ui, place, &method, mono.clone(), fade(method_color(ui, &flow.method)));
                 }
                 Column::Kind => {
-                    let text = format!("{}  {}", kind_icon(&flow.kind), flow.kind.to_uppercase());
+                    let kind = match (flow.is_websocket(), flow.kind.as_str()) {
+                        (true, "https") => "WSS",
+                        (true, _) => "WS",
+                        (_, kind) => &kind.to_uppercase(),
+                    };
+                    let text = format!("{}  {kind}", kind_icon(&flow.kind));
                     cell(ui, place, &text, words.clone(), fade(c.soft));
                 }
                 Column::Host => {

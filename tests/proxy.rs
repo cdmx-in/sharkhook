@@ -567,10 +567,13 @@ fn the_browser_command_points_the_browser_at_its_own_proxy_and_certificate() {
 
 /// A TLS connection that trusts SharkHook's certificate and asks for `name`.
 async fn tls_to(w: &SharkHook, addr: &str, name: &str) -> impl AsyncRead + AsyncWrite + Unpin + use<> {
+    tls_over(w, TcpStream::connect(addr).await.unwrap(), name).await
+}
+
+async fn tls_over(w: &SharkHook, tcp: TcpStream, name: &str) -> tokio_rustls::client::TlsStream<TcpStream> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from_pem_file(w.dir.join("home/ca.pem")).unwrap()).unwrap();
     let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-    let tcp = TcpStream::connect(addr).await.unwrap();
     TlsConnector::from(Arc::new(config)).connect(ServerName::try_from(name.to_string()).unwrap(), tcp).await.unwrap()
 }
 
@@ -729,3 +732,99 @@ async fn dns_answers_chosen_names_and_asks_upstream_for_the_rest() {
     let (_, list) = cli(&w, &["list"]);
     assert!(list.contains(&format!("https://game.test:{tls}/found")), "{list}");
 }
+
+/// One WebSocket frame, masked as a client's is or not. `first` holds its flags and its type.
+fn ws_frame(first: u8, masked: bool, data: &[u8]) -> Vec<u8> {
+    let mask = if masked { [9, 8, 7, 6] } else { [0; 4] };
+    let mut out = vec![first, 126 | if masked { 0x80 } else { 0 }];
+    out.extend((data.len() as u16).to_be_bytes());
+    out.extend(&mask[..if masked { 4 } else { 0 }]);
+    out.extend(data.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
+    out
+}
+
+/// Two compressed messages, the first in three frames with a ping between them, then one that is not compressed.
+fn ws_messages(masked: bool, name: &str) -> Vec<u8> {
+    let mut z = flate2::Compress::new(flate2::Compression::default(), false);
+    let mut deflate = |text: String| {
+        let mut out = Vec::with_capacity(4096);
+        z.compress_vec(text.as_bytes(), &mut out, flate2::FlushCompress::Sync).unwrap();
+        out.truncate(out.len() - 4);
+        out
+    };
+    let (one, two) = (deflate(format!("{name} says hello, {name} waves")), deflate(format!("{name} waves again")));
+    [
+        ws_frame(0x41, masked, &one[..4]),
+        ws_frame(0x89, masked, b"still there"),
+        ws_frame(0x00, masked, &one[4..9]),
+        ws_frame(0x80, masked, &one[9..]),
+        ws_frame(0xc1, masked, &two),
+        ws_frame(0x81, masked, format!("{name} plainly").as_bytes()),
+    ]
+    .concat()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_messages_are_readable_while_the_connection_is_open() {
+    let w = start("websocket", &[], 1);
+    let request = b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                    Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n";
+    let agreed = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                   Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+    let (sent, answer) = (ws_messages(true, "app"), ws_messages(false, "server"));
+    let script = vec![(request.to_vec(), agreed.to_vec()), (sent.clone(), answer.clone())];
+
+    // Browsers ask for a tunnel for ws:// too. Some other clients ask the proxy itself.
+    for (n, how) in ["ws tunnel", "wss", "ws"].into_iter().enumerate() {
+        let (port, mut rx) = server(script.clone(), how == "wss").await;
+        let mut tcp = TcpStream::connect(&w.addrs[0]).await.unwrap();
+        let mut request = request.to_vec();
+        if how == "ws" {
+            let whole = format!("GET ws://127.0.0.1:{port}/chat");
+            request = [whole.as_bytes(), &request[b"GET /chat".len()..]].concat();
+        } else {
+            let connect = format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n");
+            exchange(&mut tcp, connect.as_bytes(), b"HTTP/1.1 200 Connection established\r\n\r\n").await;
+        }
+        let mut client: Box<dyn Both> = match how {
+            "wss" => Box::new(tls_over(&w, tcp, "127.0.0.1").await),
+            _ => Box::new(tcp),
+        };
+        // Neither side gets a byte that the other did not send.
+        exchange(&mut client, &request, agreed).await;
+        assert_eq!(seen(&mut rx).await, script[0].0, "{how}");
+        client.write_all(&sent).await.unwrap();
+        client.flush().await.unwrap();
+        assert_eq!(read_exact(&mut client, answer.len()).await, answer, "{how}");
+        assert_eq!(seen(&mut rx).await, sent, "{how}");
+
+        let id = (n + 1).to_string();
+        let (_, shown) = cli(&w, &["show", &id]);
+        assert!(shown.contains("WebSocket") && !shown.contains("closed"), "{how}: {shown}");
+        for name in ["app", "server"] {
+            for text in ["says hello", "waves again", "plainly"] {
+                assert!(shown.contains(&format!("\n  {name} {text}")), "{how}: {shown}");
+            }
+        }
+        assert_eq!(shown.matches("in 3 frames").count(), 2, "{how}: {shown}");
+        drop(client);
+        let mut list = String::new();
+        for _ in 0..50 {
+            list = cli(&w, &["list", "closed"]).1;
+            if list.lines().count() == n + 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(list.lines().count(), n + 1, "{how}: {list}");
+    }
+
+    // Exports hold it as it was sent.
+    let pcap = w.dir.join("out.pcap");
+    assert!(cli(&w, &["pcap", pcap.to_str().unwrap()]).0);
+    let bytes = std::fs::read(&pcap).unwrap();
+    assert!(bytes.windows(sent.len()).any(|w| w == sent) && bytes.windows(answer.len()).any(|w| w == answer));
+}
+
+trait Both: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Both for T {}

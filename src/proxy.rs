@@ -288,11 +288,13 @@ pub fn looks_http(start: &[u8]) -> bool {
         || line.windows(7).any(|w| w == b" HTTP/1")
 }
 
-/// Turns a proxy-style request (`GET http://host/path`) into what the server expects.
+/// Turns a proxy-style request (`GET http://host/path`, or `ws://` from some WebSocket clients) into what the server expects.
 /// Only the request line changes, and headers meant for the proxy are removed.
 fn to_origin(head: &Head) -> Option<(Target, Head, String)> {
     let url = head.target();
-    let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..])?;
+    let after =
+        |scheme: &str| url.get(..scheme.len()).filter(|p| p.eq_ignore_ascii_case(scheme)).map(|p| &url[p.len()..]);
+    let rest = after("http://").or_else(|| after("ws://"))?;
     let cut = rest.find(['/', '?']).unwrap_or(rest.len());
     let (host, port) = authority(&rest[..cut], 80).ok()?;
     let path = match &rest[cut..] {
@@ -346,6 +348,11 @@ where
             continue;
         }
         flow.status = status;
+        if status == 101 {
+            let to: String = head.values("upgrade").join(" ").chars().take(40).collect();
+            let websocket = to.eq_ignore_ascii_case("websocket");
+            flow.add_note(&if websocket { "WebSocket".into() } else { format!("upgraded to {to}") });
+        }
         // Before the answer has all arrived: a request sent right after it needs its cookies.
         heard(flow, &head);
         let (body, odd) = framing(&head, Some(&flow.method));
@@ -987,6 +994,11 @@ impl Proxy {
                 }
             };
             let down = response(&self.store, ur, w, &mut flow, &down_rec, odd && in_tunnel, &hear);
+            // Off, nothing more is decrypted, and bytes missed would leave the messages after them unreadable. So a
+            // WebSocket ends when the proxy is switched, either way, and the app opens it again.
+            let mut on = self.store.recording.subscribe();
+            let was = *on.borrow();
+            let switched = async { drop(on.wait_for(|on| *on != was).await) };
             tokio::pin!(up, down);
             // The server may answer before the body has been sent (100 Continue, an early error).
             tokio::select! {
@@ -1003,9 +1015,13 @@ impl Proxy {
                     keeps?;
                     Ok(false)
                 }
+                () = switched, if upgrade => Ok(false),
             }
         }
         .await;
+        if flow.status == 101 {
+            self.store.mark(id, "closed");
+        }
 
         match result {
             Ok(reuse) if reuse && client_keeps => Ok(true),
@@ -1277,6 +1293,79 @@ mod tests {
         let left =
             std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "cap"));
         assert_eq!(left.count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_websocket_is_recorded_only_when_it_should_be() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-upgraded-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false));
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = server.local_addr().unwrap();
+        // Agrees, hands out a cookie and says back what it is told.
+        tokio::spawn(async move {
+            while let Ok((mut peer, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let _ = peer.read(&mut vec![0; 4096]).await;
+                    let head = "HTTP/1.1 101 Go\r\nUpgrade: WebSocket\r\nSet-Cookie: sid=live; Path=/\r\n\r\n";
+                    peer.write_all(head.as_bytes()).await.unwrap();
+                    let (mut r, mut w) = peer.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        let listening = proxy.listen("127.0.0.1:0", Mode::Http).unwrap();
+        let open = async |path: &str| {
+            let mut client = TcpStream::connect(listening).await.unwrap();
+            let ask = format!("GET http://{at}{path} HTTP/1.1\r\nHost: {at}\r\nUpgrade: websocket\r\n\r\n");
+            client.write_all(ask.as_bytes()).await.unwrap();
+            assert!(read_head(&mut BufReader::with_capacity(1, &mut client)).await.unwrap().unwrap().status() == 101);
+            client
+        };
+        let say = async |client: &mut TcpStream| {
+            client.write_all(b"\x81\x02hi").await.unwrap();
+            let mut got = [0; 4];
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"\x81\x02hi");
+        };
+        proxy.scope.lock().unwrap().set(&format!("ws://{}/in", at.ip()));
+        proxy.scope.lock().unwrap().record_only = true;
+        let mut outside = open("/out").await;
+        say(&mut outside).await;
+        assert!(proxy.store.flows().is_empty());
+        assert_eq!(proxy.jar.lock().unwrap().list(cookies::now()).count(), 0);
+
+        let mut inside = open("/in").await;
+        say(&mut inside).await;
+        let flow = proxy.store.flows()[0].clone();
+        assert!(flow.is_websocket() && flow.note == "WebSocket", "{}", flow.note);
+        assert_eq!(proxy.jar.lock().unwrap().list(cookies::now()).count(), 1);
+        assert!(proxy.store.request(flow.id).unwrap().ends_with(b"\r\n\r\n"), "without the messages");
+
+        // Switched off, it ends, and so does one that is not recorded. The app's next one passes unseen until the proxy
+        // is on again.
+        let ends = async |client: &mut TcpStream| {
+            let mut buf = [0; 16];
+            assert_eq!(timeout(Duration::from_secs(5), client.read(&mut buf)).await.unwrap().unwrap(), 0);
+        };
+        let size = proxy.store.size(flow.id);
+        proxy.store.recording.send_replace(false);
+        ends(&mut inside).await;
+        ends(&mut outside).await;
+        assert_eq!(proxy.store.get(flow.id).unwrap().note, "WebSocket, closed");
+        let mut unseen = open("/in").await;
+        say(&mut unseen).await;
+        assert!(proxy.store.size(flow.id) == size && proxy.store.flows().len() == 1);
+        proxy.store.recording.send_replace(true);
+        ends(&mut unseen).await;
+
+        // Deleted while it is open, it works on and does not come back.
+        let mut again = open("/in").await;
+        proxy.store.clear().unwrap();
+        say(&mut again).await;
+        drop(again);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(proxy.store.flows().is_empty() && !dir.join("index.tsv").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

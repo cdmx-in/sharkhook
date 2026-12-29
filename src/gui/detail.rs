@@ -1,6 +1,8 @@
 //! One flow: its request and response side by side, or for a stream its parts, fields and bytes. Protocols are
 //! decoded as soon as they are looked at.
 
+mod socket;
+
 use std::{
     collections::HashSet,
     ops::Range,
@@ -25,7 +27,9 @@ use crate::{
     decode::{self, Node, Part},
     dissect, send,
     store::{Flow, Store, changed, joined},
+    websocket,
 };
+use socket::Socket;
 
 struct View {
     flow: Flow,
@@ -68,6 +72,8 @@ pub struct Detail {
     response: Side,
     /// For what is not HTTP.
     stream: Tree,
+    /// For a WebSocket.
+    pub socket: Socket,
     /// How much of the width the response has.
     across: Share,
     /// Which of the two is shown when there is room for one.
@@ -163,7 +169,7 @@ fn outline(nodes: &[Node]) -> String {
     out
 }
 
-/// Bytes as numbers and text. Half as many in a line when there is little room.
+/// Bytes as numbers and text that can be selected. Half as many in a line when there is little room.
 pub fn hex(ui: &mut Ui, data: &[u8], field: Option<&Range<usize>>, jump: bool) {
     let c = colors(ui);
     let font = FontId::monospace(12.5);
@@ -202,9 +208,8 @@ pub fn hex(ui: &mut Ui, data: &[u8], field: Option<&Range<usize>>, jump: bool) {
                 let c = if shown { byte as char } else { '.' };
                 job.append(c.encode_utf8(&mut [0; 4]), 0.0, format(i, if shown { &letters } else { &quiet }));
             }
-            let galley = ui.painter().layout_job(job);
-            let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x, height), Sense::hover());
-            ui.painter().galley(rect.min, galley, c.text);
+            ui.add(egui::Label::new(job).selectable(true).extend());
+            ui.add_space(3.0);
         }
     });
 }
@@ -447,22 +452,24 @@ impl Detail {
     /// Re-reads and decodes the flow when it has changed.
     fn refresh(&mut self, store: &Store, id: u64) {
         let (size, version) = (store.size(id), store.version());
-        if self.view.as_ref().is_some_and(|v| v.flow.id == id && v.size == size && v.version == version) {
+        let same = |v: &View| v.flow.id == id && (v.size == size || v.flow.is_websocket());
+        if self.view.as_ref().is_some_and(|v| same(v) && v.version == version) {
             return;
         }
         let Some(flow) = store.get(id) else { return };
         // Another flow changed, not this one.
-        if let Some(v) = self.view.as_mut().filter(|v| v.flow.id == id && v.size == size) {
+        if let Some(v) = self.view.as_mut().filter(|v| same(v)) {
             (v.flow, v.version) = (flow, version);
             return;
         }
-        let chunks = store.chunks(id).unwrap_or_default();
+        let chunks = match flow.is_websocket() {
+            // Its messages are read as they come, by `socket`.
+            true => store.chunks_from(id, &mut 0, 1024 * 1024).map(websocket::opening),
+            false => store.chunks(id),
+        };
+        let chunks = chunks.unwrap_or_default();
         let parts = decode::decode(&flow, &chunks);
         let (request, response) = (joined(&chunks, true), joined(&chunks, false));
-        // The messages of a WebSocket are only readable decoded.
-        if flow.status == 101 && self.view.as_ref().is_none_or(|v| v.flow.id != id) {
-            self.view_as(Show::Decoded);
-        }
         self.view = Some(View { flow, size, version, parts, request, response, asked: false });
     }
 
@@ -514,7 +521,15 @@ impl Detail {
                 "Only the start was kept. SharkHook keeps 16 MiB of each flow and 10 GiB in a project; the rest was passed on but not recorded.",
             );
         }
-        if view.flow.is_http() {
+        if view.flow.is_websocket() {
+            if self.socket.read(&app.proxy.store, &view.flow) {
+                ui.ctx().request_repaint();
+            }
+            self.socket.show(ui);
+        }
+        if view.flow.is_websocket() && !self.socket.opening {
+            // Its messages are shown.
+        } else if view.flow.is_http() {
             self.messages(ui, &view);
         } else {
             let parts: Vec<&Part> = view.parts.iter().collect();

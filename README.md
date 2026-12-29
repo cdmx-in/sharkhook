@@ -38,6 +38,7 @@ and Windows, with a window and a command line.
 | | Feature | What you get |
 |:-:|---|---|
 | <img src="docs/art/web.svg" width="20" height="20" alt="" align="top"> | **HTTP and HTTPS proxy** | On `127.0.0.1:8080`. Requests and responses are kept byte for byte. |
+| <img src="docs/art/web.svg" width="20" height="20" alt="" align="top"> | **WebSocket** | The messages of both sides in one list while the connection is open, with time, type and size. Compressed ones are readable, and each can be copied whole, as text or hex. |
 | <img src="docs/art/socks.svg" width="20" height="20" alt="" align="top"> | **SOCKS5** | On the same port, for TCP and UDP to any number of servers. |
 | <img src="docs/art/android.svg" width="20" height="20" alt="" align="top"> | **Android devices** | Connected over ADB: one command or button points them here and puts them back afterwards. |
 | <img src="docs/art/forward.svg" width="20" height="20" alt="" align="top"> | **TCP, TLS and UDP forwarders** | For apps without proxy settings. TLS is decrypted in the middle. |
@@ -101,13 +102,15 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 - The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder** and **Comparer**. Right-click a
   flow to send it to one, or to copy it as a `curl` command.
 - The **Proxy** switch turns recording off and on. Off, traffic passes straight through: nothing is decrypted,
-  recorded or held, and the test browser keeps working. A connection that was being decrypted is closed, and the app's
-  next one passes untouched.
+  recorded or held, and the test browser keeps working. A connection that was being decrypted, or is a WebSocket, is
+  closed, and the app's next one passes untouched.
 - **Scope** takes the addresses you care about, one a line: `api.example.com`, `*.example.com`,
   `https://example.com/shop/`, and `!` in front to leave one out. Only those are listed and held, and, if you say so,
   recorded. Right-click a flow to add or leave out its host.
 - The bin beside it deletes what was recorded, or sets SharkHook to keep nothing after closing.
 - Requests and responses are text you can select across lines; the button above each copies all of it.
+- A WebSocket is marked **WS** or **WSS** and opens as a list of messages. Click one to read it, and again to close it.
+  **Handshake** shows the request and the answer that opened the connection.
 - **Cookies**, at the top right, lists the session cookies seen through the proxy. Repeater and Intruder add them to the
   requests they belong to. They are kept in memory only, and those that last as long as the browser go when the test
   browser closes.
@@ -366,7 +369,8 @@ sharkhook --help              Everything else
 - On Windows, when a server refuses an upload and drops the connection without reading it, Windows throws the server's
   answer away, and SharkHook shows 502.
 - Each flow keeps the first 16 MiB, and a project 10 GiB; traffic past that is forwarded but not recorded. Start a new
-  one with `--project`.
+  one with `--project`. That goes for a long WebSocket too. Its list has at most 200,000 messages, and compressed ones
+  are expanded up to 64 MiB in all.
 - At most 100 requests are held at a time, and requests over 256 KiB can be held but not edited.
 - When the proxy listens beyond this machine, clients elsewhere can use it, but not to reach services on this machine.
 - The test browser does not start as root. On Ubuntu 23.10 and newer the downloaded browser may be refused its
