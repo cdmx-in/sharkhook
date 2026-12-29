@@ -5,7 +5,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 
 use crate::store::Rec;
 
-const MAX_HEAD: usize = 64 * 1024;
+pub const MAX_HEAD: usize = 64 * 1024;
 
 pub fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
@@ -158,7 +158,7 @@ where
     Ok(done)
 }
 
-async fn line<R, W>(r: &mut R, w: &mut W, rec: Option<&Rec>) -> io::Result<Vec<u8>>
+pub async fn line<R, W>(r: &mut R, w: &mut W, rec: Option<&Rec>) -> io::Result<Vec<u8>>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,

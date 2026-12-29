@@ -51,6 +51,7 @@ pub mod icon {
     pub const START: &str = "\u{e3d0}";
     pub const TREE: &str = "\u{e67c}";
     pub const RESEND: &str = "\u{e3f6}";
+    pub const REPLACE: &str = RESEND;
     pub const WAVES: &str = "\u{e6de}";
     pub const HEX: &str = "\u{ee60}";
     pub const KEYBOARD: &str = "\u{e2d8}";

@@ -33,6 +33,7 @@ use crate::{
     cookies::{self, Jar},
     dns::Names,
     intercept::{EDITED, Framing, Gate, Queue, RULES, Rules, Switch, pipe, rules_here},
+    replace::{self, Replace},
     scope::Scope,
     store::{Flow, Rec, Store, changed, warn},
     transparent::{self, canonical},
@@ -168,6 +169,8 @@ pub struct Proxy {
     pub intercept: Mutex<Intercept>,
     /// The addresses that are listed, held and recorded.
     pub scope: Mutex<Scope>,
+    /// The match and replace rules for requests on their way to servers.
+    pub replace: Mutex<Replace>,
     /// The cookies of the apps that go through here, for the requests sent from here.
     pub jar: Mutex<Jar>,
     /// Messages held on TCP, TLS and UDP flows.
@@ -405,6 +408,7 @@ impl Proxy {
         }
         Proxy {
             scope: Mutex::new(Scope::load(&store.dir)),
+            replace: Mutex::new(Replace::load(&store.dir)),
             jar: Mutex::default(),
             store,
             ca,
@@ -1014,9 +1018,30 @@ impl Proxy {
         let mut request = head.0;
         let mut dropped = false;
         let small = matches!(body, Body::None) || matches!(body, Body::Len(n) if n <= MAX_HELD);
-        if !odd && !upgrade && small && self.wants(&flow) {
+        // Scope and filter go by what the app asked for, whatever the rules make of it.
+        let asked = flow.clone();
+        // Match and replace, before the request is held, recorded or sent.
+        let (mut ahead, mut rewritten) = (Vec::new(), false);
+        let rules = self.replace.lock().unwrap().ready();
+        if heard && !odd && !rules.is_empty() {
+            let done = replace::request(rules, request, body, upgrade, r, w, || self.store.is_recording()).await?;
+            (request, body, ahead, rewritten) = (done.request, done.body, done.ahead, done.changed);
+            if let Some((method, path)) = done.line {
+                // An answer to HEAD has no body: the client would read the next one wrongly.
+                client_keeps &= (method == "HEAD") == (flow.method == "HEAD");
+                (flow.method, flow.path) = (method, path);
+            }
+            if rewritten {
+                flow.add_note(replace::REWRITTEN);
+                if !self.scope.lock().unwrap().allows(&flow) {
+                    flow.add_note(replace::LEFT_SCOPE);
+                }
+            }
+            done.notes.iter().for_each(|note| flow.add_note(note));
+        }
+        if !odd && !upgrade && small && self.wants(&asked) {
             let head = Head(request.clone());
-            if head.has_token("expect", "100-continue") {
+            if body != Body::None && head.has_token("expect", "100-continue") {
                 w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                 w.flush().await?;
             }
@@ -1027,7 +1052,7 @@ impl Proxy {
                     if edited != request {
                         // It may now be something the client does not expect the answer to.
                         client_keeps = false;
-                        flow.note = EDITED.into();
+                        flow.add_note(EDITED);
                     }
                     let head = Head(edited);
                     (flow.method, flow.path) = (head.method(), head.target());
@@ -1037,12 +1062,12 @@ impl Proxy {
             }
         }
 
-        let keep = self.scope.lock().unwrap().records(&flow);
+        let keep = rewritten || self.scope.lock().unwrap().records(&flow);
         let (id, up_rec, down_rec) = self.store.new_flow_if(keep)?;
         flow.id = id;
         if dropped {
             up_rec.write(&request)?;
-            flow.note = "dropped".into();
+            flow.add_note("dropped");
             self.store.add(flow);
             reply(w, "502 Bad Gateway", "text/plain", "Dropped in SharkHook.\n").await?;
             return Ok(false);
@@ -1069,7 +1094,7 @@ impl Proxy {
                 Err(e) => {
                     up_rec.write(&request)?;
                     flow.status = 502;
-                    flow.note = format!("unreachable: {e}");
+                    flow.add_note(&format!("unreachable: {e}"));
                     self.store.add(flow);
                     let text = format!("SharkHook could not reach {}: {e}\n", target.host);
                     reply(w, "502 Bad Gateway", "text/plain", &text).await?;
@@ -1085,7 +1110,8 @@ impl Proxy {
             uw.flush().await?;
             let through = odd || upgrade;
             let up = async {
-                relay(r, uw, if through { Body::Close } else { body }, Some(&up_rec)).await?;
+                let mut from = (&ahead[..]).chain(&mut *r);
+                relay(&mut from, uw, if through { Body::Close } else { body }, Some(&up_rec)).await?;
                 if through {
                     uw.shutdown().await?;
                 }
@@ -1137,7 +1163,7 @@ impl Proxy {
                 *upstream = None;
                 // With no status yet, no answer has gone to the client.
                 if flow.status == 0 {
-                    flow.note = format!("failed: {e}");
+                    flow.add_note(&format!("failed: {e}"));
                     self.store.add(flow);
                     reply(w, "502 Bad Gateway", "text/plain", &format!("SharkHook: {e}\n")).await?;
                     return Ok(false);

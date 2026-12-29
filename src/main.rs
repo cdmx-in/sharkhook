@@ -19,6 +19,7 @@ mod mcp;
 mod pcap;
 mod proto;
 mod proxy;
+mod replace;
 mod saved;
 mod scope;
 mod send;

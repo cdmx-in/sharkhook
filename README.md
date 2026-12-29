@@ -114,6 +114,12 @@ flag makes this browser, and nothing else on your system, accept certificates fr
   `https://example.com/shop/`, and `!` in front to leave one out. Only those are listed and held, and, if you say so,
   recorded. Right-click a flow to add or leave out its host.
 - The bin beside it deletes what was recorded, or sets SharkHook to keep nothing after closing.
+- **Replace** rewrites requests on their way to the server: the method, the path and query, any header (leave the
+  match empty to add one, replace a line with nothing to remove it) or the body, as plain text or a regular
+  expression, each rule with its own switch. Only while the proxy is on and only for what is in scope. A held request
+  shows the result and the flow is marked `rewritten`. `Content-Length` is counted again; bodies over 8 MB, or
+  compressed with anything but gzip and deflate, are left as they are. The request that opens a WebSocket is
+  rewritten like any other; the messages after it are not.
 - Requests and responses are text you can select across lines; the button above each copies all of it.
 - A WebSocket is marked **WS** or **WSS** and opens as a list of messages. Click one to read it, and again to close it.
   **Handshake** shows the request and the answer that opened the connection.

@@ -17,6 +17,7 @@ brotli-decompressor = "6.4.2"
 eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "glow", "system_fonts", "x11", "wayland"] }
 flate2 = "1.2.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+regex-lite = "0.1"
 ring = "0.17.14"
 ruzstd = "0.9.1"
 rustls-native-certs = "0.8.5"

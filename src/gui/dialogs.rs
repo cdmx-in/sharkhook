@@ -8,14 +8,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{self, Align, Context, Layout, RichText, Sense, Stroke, TextEdit, Ui, vec2};
+use eframe::egui::{self, Align, Context, Layout, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2};
 
 use super::{
     App,
     listeners::kind_icon,
     table::{day_and_clock, thousands},
     theme::{colors, icon, mono, strong, tint},
-    widgets::{Look, Tone, button, callout, choice, dialog, enabled, field, item, select, soft, spinner, switch},
+    widgets::{
+        Look, Tone, button, callout, choice, dialog, enabled, field, item, segmented, select, soft, spinner, switch,
+    },
 };
 use crate::{
     android,
@@ -23,6 +25,7 @@ use crate::{
     cookies::{self, Cookie},
     dns::plain,
     proxy::{Mode, forward_spec},
+    replace::{MAX_RULES, MAX_TEXT, PARTS, Part, Rule},
     scope::Scope,
     store::{changed, warn},
     transparent,
@@ -38,6 +41,7 @@ pub enum Dialog {
     Scope(String),
     Logs,
     Cookies,
+    Replace,
 }
 
 /// How far making a new certificate has got. It takes two presses.
@@ -775,6 +779,84 @@ fn scope(ui: &mut Ui, app: &App, typed: &mut String) -> bool {
     done
 }
 
+/// What to type in an empty rule.
+fn examples(part: Part, regex: bool) -> (&'static str, &'static str) {
+    match (part, regex) {
+        (Part::Method, _) => ("Match, such as PUT", "Replace with, such as PATCH"),
+        (Part::Path, false) => ("Match, such as /v1/", "Replace with, such as /v2/"),
+        (Part::Path, true) => (r"Match, such as id=\d+", "Replace with, such as id=1"),
+        (Part::Header, false) => ("Match, or nothing to add a header", "Name: value, or nothing to remove"),
+        (Part::Header, true) => ("Match, such as (?i)^user-agent:.*", "Name: value, or nothing to remove"),
+        (Part::Body, false) => (r#"Match, such as "role":"user""#, r#"Replace with, such as "role":"admin""#),
+        (Part::Body, true) => (r#"Match, such as "id":(\d+)"#, "Replace with; $1 is the first group"),
+    }
+}
+
+/// The match and replace rules. Returns true when it is done.
+fn replace(ui: &mut Ui, app: &App) -> bool {
+    soft(
+        ui,
+        "Requests are rewritten on the way to the server, by each rule in turn, while the proxy is on and only for \
+         what is in scope. Answers, WebSocket messages, Repeater and Intruder are left alone.",
+    );
+    ui.add_space(4.0);
+    let before = app.proxy.replace.lock().unwrap().rules().to_vec();
+    let mut rules = before.clone();
+    let mut gone = None;
+    let c = colors(ui);
+    // The rules scroll by themselves, so that the buttons under them stay in sight.
+    let room = (ui.ctx().content_rect().height() - ui.min_rect().height() - 202.0).max(200.0);
+    let added = egui::Id::new("rule added");
+    let list = ScrollArea::vertical().max_height(room).min_scrolled_height(room).auto_shrink([false, true]);
+    list.show(ui, |ui| {
+        for (i, rule) in rules.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                let frame = egui::Frame::new().fill(c.raised).stroke(Stroke::new(1.0, c.line));
+                frame.corner_radius(10).inner_margin(10.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        switch(ui, &mut rule.on, c.accent, &format!("Rule {}", i + 1));
+                        segmented(ui, &mut rule.part, c.accent, &PARTS);
+                        switch(ui, &mut rule.regex, c.accent, "Regex");
+                        if button(ui, Look::Quiet, icon::DROP, "").on_hover_text("Delete this rule").clicked() {
+                            gone = Some(i);
+                        }
+                    });
+                    let (find, with) = examples(rule.part, rule.regex);
+                    for (text, hint) in [(&mut rule.find, find), (&mut rule.with, with)] {
+                        let edit = field(text, "", hint).font(egui::TextStyle::Monospace).char_limit(MAX_TEXT);
+                        ui.add(edit.desired_width(f32::INFINITY));
+                    }
+                    if let Err(problem) = rule.check() {
+                        ui.label(RichText::new(problem).size(12.5).color(c.warn));
+                    }
+                });
+            });
+        }
+        // A new rule is below what is in sight: follow it, on the frame that has it.
+        if ui.data_mut(|d| d.remove_temp::<bool>(added)).is_some() {
+            ui.scroll_to_cursor(Some(Align::BOTTOM));
+        }
+    });
+    if let Some(i) = gone {
+        rules.remove(i);
+    }
+    let (mut done, mut add) = (false, false);
+    footer(ui, |ui| {
+        done = button(ui, Look::Primary, icon::CHECK, "Done").clicked();
+        add = enabled(ui, rules.len() < MAX_RULES, Look::Plain, icon::PLUS, "Add rule").clicked();
+    });
+    if add {
+        rules.push(Rule::default());
+        ui.data_mut(|d| d.insert_temp(added, true));
+        ui.ctx().request_repaint();
+    }
+    if rules != before {
+        app.change_rules(rules);
+    }
+    done
+}
+
 /// Clearing what was recorded, and whether it outlives the window.
 fn logs(ui: &mut Ui, app: &App) -> bool {
     let store = &app.proxy.store;
@@ -887,6 +969,7 @@ pub fn show(ctx: &Context, app: &App, open: &mut Dialog, devices: &Devices, clos
         Dialog::Scope(typed) => dialog(ctx, "scope", icon::SCOPE, "Scope", 520.0, |ui| scope(ui, app, typed)),
         Dialog::Logs => dialog(ctx, "logs", icon::DROP, "Recorded traffic", 460.0, |ui| logs(ui, app)),
         Dialog::Cookies => dialog(ctx, "cookies", icon::COOKIE, "Session cookies", 560.0, |ui| cookies(ui, app)),
+        Dialog::Replace => dialog(ctx, "replace", icon::REPLACE, "Match and replace", 560.0, |ui| replace(ui, app)),
     };
     if done || close {
         ctx.memory_mut(|m| m.stop_text_input());

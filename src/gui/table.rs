@@ -13,6 +13,7 @@ use super::{
     widgets::{Look, button, cell, depths, field, item, key_item, select, since_shown, soft},
 };
 use crate::{
+    replace::LEFT_SCOPE,
     scope::Scope,
     store::{Flow, Store},
 };
@@ -172,7 +173,8 @@ impl Table {
         let mut text = String::new();
         self.rows.clear();
         self.rows.extend(flows.iter().enumerate().filter_map(|(i, f)| {
-            let fits = q.scope.as_ref().is_none_or(|s| s.allows(f))
+            // One that a rule took out of scope was asked for inside it.
+            let fits = q.scope.as_ref().is_none_or(|s| s.allows(f) || f.note.contains(LEFT_SCOPE))
                 && q.kind.is_none_or(|k| f.kind == k || k == "ws" && f.is_websocket())
                 && q.result.is_none_or(|r| f.is_http() && f.status / 100 == r)
                 && (search.is_empty() || {

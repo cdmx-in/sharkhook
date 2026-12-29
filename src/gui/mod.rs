@@ -35,6 +35,7 @@ use crate::{
     browser::{self, Offer},
     pcap,
     proxy::{DEFAULT_LISTEN, Mode, Proxy, Target},
+    replace::Rule,
     scope::Scope,
     send,
     store::{ON_CHANGE, changed, joined, private_file, warn},
@@ -297,6 +298,15 @@ impl App {
         }
     }
 
+    /// Changes the match and replace rules and keeps them with the project.
+    fn change_rules(&self, rules: Vec<Rule>) {
+        let mut all = self.proxy.replace.lock().unwrap();
+        all.set(rules);
+        if let Err(e) = all.save(&self.proxy.store.dir) {
+            self.notices.say("replace", Tone::Bad, format!("The rules could not be saved: {e}"));
+        }
+    }
+
     /// Switches the proxy on or off. Off, everything waiting is sent on and nothing more is looked at.
     fn set_proxy(&self, on: bool, was: Option<SocketAddr>) {
         self.proxy.store.recording.send_replace(on);
@@ -514,24 +524,30 @@ impl Gui {
             if switch(ui, &mut running, c.accent, text).on_hover_text(tip).changed() {
                 self.app.set_proxy(running, self.proxy_was);
             }
+            // A narrow window with something waiting has room for the port only, and the browser's icon.
+            let short = waiting > 0 && width < 760.0;
             if let Some(addr) = now {
                 let tip = "The proxy is listening here. Click to change or copy the address.";
-                // A narrow window with something waiting has room for the port only.
-                let short = waiting > 0 && width < 640.0;
                 let text = if short { format!(":{}", addr.port()) } else { addr.to_string() };
                 let chip = choice(ui, running, icon::TCP, &format!("{text}  {}", icon::DOWN)).on_hover_text(tip);
                 if listeners::address_menu(&chip, &self.app, addr) {
                     self.dialog = Some(Dialog::Listener(Form::change(addr, false, "Proxy")));
                 }
             }
-            let text = if width < 600.0 { "Browser" } else { "Open test browser" };
+            let text = if short {
+                ""
+            } else if width < 760.0 || waiting > 0 && width < 1100.0 {
+                "Browser"
+            } else {
+                "Open test browser"
+            };
             let tip = "A separate browser that already uses this proxy and trusts its certificate";
             if button(ui, Look::Primary, icon::BROWSER, text).on_hover_text(tip).clicked() {
                 self.app.open_browser();
             }
             ui.add_space(8.0);
             ui.add_enabled_ui(recording, |ui| {
-                on = self.hold(ui, if width < 600.0 { "Hold" } else { "Hold requests" });
+                on = self.hold(ui, if width < 700.0 { "Hold" } else { "Hold requests" });
             });
             if on && inline {
                 self.hold_filter(ui, if waiting > 0 { 150.0 } else { 220.0 });
@@ -550,6 +566,12 @@ impl Gui {
                 let tip = "Which addresses are listed, held and recorded";
                 if choice(ui, scoped, icon::SCOPE, text).on_hover_text(tip).clicked() {
                     self.open_scope();
+                }
+                let rewriting = !self.app.proxy.replace.lock().unwrap().ready().is_empty();
+                let text = if ui.available_width() < 110.0 { "" } else { "Replace" };
+                let tip = "Match and replace: rules that rewrite requests on their way to the server";
+                if choice(ui, rewriting, icon::REPLACE, text).on_hover_text(tip).clicked() {
+                    self.dialog = Some(Dialog::Replace);
                 }
             });
         });
@@ -966,6 +988,7 @@ mod tests {
         ca::Ca,
         intercept::{Framing, Gate, RULES, Rules, Switch},
         proxy::Held as HeldRequest,
+        replace::{PARTS, Part},
         store::{Flow, Store},
     };
     use eframe::egui::{FontFamily, RawInput, Rect, Shape, epaint::ClippedShape, pos2};
@@ -1250,8 +1273,16 @@ mod tests {
     /// Every screen and dialog, from the smallest window to a large one.
     #[test]
     fn text_fits_and_the_window_rests() {
-        let sizes =
-            [(600.0, 400.0), (800.0, 560.0), (960.0, 540.0), (1000.0, 700.0), (1280.0, 800.0), (1920.0, 1080.0)];
+        let sizes = [
+            (600.0, 400.0),
+            (640.0, 480.0),
+            (720.0, 480.0),
+            (800.0, 560.0),
+            (960.0, 540.0),
+            (1000.0, 700.0),
+            (1280.0, 800.0),
+            (1920.0, 1080.0),
+        ];
         let wrong: Vec<String> = std::thread::scope(|s| {
             let runs = sizes.map(|(w, h)| s.spawn(move || every_screen(vec2(w, h))));
             runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
@@ -1352,6 +1383,16 @@ mod tests {
                         Max-Age=600\r\nSet-Cookie: theme=dark\r\n\r\n";
         rig.gui.app.proxy.hear(&target, request.as_bytes(), cookies);
         let typed = "api.example.com\n!api.example.com/health\nnot a line".to_string();
+        // One rule of each kind, one that cannot be used and one with more in it than fits.
+        let rule =
+            |part, regex, find: &str, with: &str| Rule { on: true, part, regex, find: find.into(), with: with.into() };
+        rig.gui.app.change_rules(vec![
+            rule(Part::Method, false, "PUT", "PATCH"),
+            rule(Part::Path, true, "(unclosed", ""),
+            rule(Part::Header, false, "", ""),
+            rule(Part::Header, true, "(?i)^authorization:.*", &"Authorization: Bearer 0123456789".repeat(8)),
+            Rule { on: false, ..rule(Part::Body, false, "", "") },
+        ]);
         let rest = [
             Dialog::Certificate(Renewal::No),
             Dialog::Certificate(Renewal::Asked),
@@ -1366,6 +1407,17 @@ mod tests {
         let here = rig.gui.app.proxy.http_addr().unwrap();
         for dialog in rest.into_iter().chain(Form::each().chain(Form::changes(here)).map(Dialog::Listener)) {
             rig.gui.dialog = Some(dialog);
+            rig.check("dialog", &mut wrong);
+        }
+        rig.gui.dialog = None;
+        // The rules two at a time, as a list of them may scroll: those made above, then the hints of empty ones.
+        let mut lists: Vec<Vec<Rule>> =
+            rig.gui.app.proxy.replace.lock().unwrap().rules().chunks(2).map(Vec::from).collect();
+        let empty = |part| [false, true].map(|regex| Rule { part, regex, ..Rule::default() });
+        lists.extend(PARTS.map(|part| empty(part.0).to_vec()));
+        for rules in lists {
+            rig.gui.app.change_rules(rules);
+            rig.gui.dialog = Some(Dialog::Replace);
             rig.check("dialog", &mut wrong);
         }
         rig.gui.dialog = None;
