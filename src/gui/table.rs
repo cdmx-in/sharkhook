@@ -12,7 +12,10 @@ use super::{
     theme::{bold, colors, icon, tint},
     widgets::{Look, button, cell, depths, field, item, key_item, select, since_shown, soft},
 };
-use crate::store::{Flow, Store};
+use crate::{
+    scope::Scope,
+    store::{Flow, Store},
+};
 
 const ROW: f32 = 28.0;
 const KINDS: [&str; 5] = ["http", "https", "tcp", "tls", "udp"];
@@ -54,12 +57,14 @@ struct Query {
     kind: Option<&'static str>,
     result: Option<u16>,
     sort: (Column, bool),
+    /// Set when what is outside it is hidden.
+    scope: Option<Scope>,
 }
 
 pub struct Table {
     query: Query,
     built: Option<Query>,
-    /// Places in the store's list, which only ever grows.
+    /// Places in the store's list, which only grows until it is cleared.
     rows: Vec<usize>,
     /// Scroll position and height as last drawn.
     view: (f32, f32),
@@ -72,7 +77,7 @@ pub struct Table {
 impl Default for Table {
     fn default() -> Table {
         let sort = (Column::Id, true);
-        let query = Query { version: 0, search: String::new(), kind: None, result: None, sort };
+        let query = Query { version: 0, search: String::new(), kind: None, result: None, sort, scope: None };
         Table { query, built: None, rows: Vec::new(), view: (0.0, 0.0), scroll_to: None, fresh: Vec::new(), newest: 0 }
     }
 }
@@ -82,6 +87,10 @@ pub enum Picked {
     To(Tool, u64),
     Curl(u64),
     Copy(String),
+    /// Add this line to the scope.
+    Scope(String),
+    /// Show also what is not in scope.
+    Everything,
 }
 
 /// In local time, for people: 3:07:42 PM.
@@ -162,7 +171,8 @@ impl Table {
         let mut text = String::new();
         self.rows.clear();
         self.rows.extend(flows.iter().enumerate().filter_map(|(i, f)| {
-            let fits = q.kind.is_none_or(|k| f.kind == k)
+            let fits = q.scope.as_ref().is_none_or(|s| s.allows(f))
+                && q.kind.is_none_or(|k| f.kind == k)
                 && q.result.is_none_or(|r| f.is_http() && f.status / 100 == r)
                 && (search.is_empty() || {
                     text.clear();
@@ -190,7 +200,12 @@ impl Table {
         self.built = Some(self.query.clone());
     }
 
-    pub fn is_filtered(&self) -> bool {
+    /// Whether flows may be left out of the list.
+    pub fn is_partial(&self) -> bool {
+        self.is_filtered() || self.query.scope.is_some()
+    }
+
+    fn is_filtered(&self) -> bool {
         !self.query.search.is_empty() || self.query.kind.is_some() || self.query.result.is_some()
     }
 
@@ -226,6 +241,10 @@ impl Table {
             return None;
         }
         let flows = store.flows();
+        // Cleared since the rows were made.
+        if self.rows.iter().any(|&i| i >= flows.len()) {
+            return None;
+        }
         let last = self.rows.len() as isize - 1;
         let now = selected.and_then(|id| self.rows.iter().position(|&i| flows[i].id == id));
         let to = match now {
@@ -284,8 +303,9 @@ impl Table {
         });
     }
 
-    pub fn show(&mut self, ui: &mut Ui, store: &Store, selected: Option<u64>) -> Option<Picked> {
+    pub fn show(&mut self, ui: &mut Ui, store: &Store, scope: &Scope, selected: Option<u64>) -> Option<Picked> {
         self.filters(ui);
+        self.query.scope = (scope.hide && scope.len() > 0).then(|| scope.clone());
         self.query.version = store.version();
         let flows = store.flows();
         self.build(&flows);
@@ -295,8 +315,7 @@ impl Table {
         if self.rows.is_empty() {
             let any = !flows.is_empty();
             drop(flows);
-            self.nothing(ui, any);
-            return None;
+            return self.nothing(ui, any);
         }
 
         let mut picked = None;
@@ -470,6 +489,14 @@ impl Table {
                 chosen = Some(Picked::To(Tool::Decoder, flow.id));
             }
             ui.separator();
+            let host = if flow.host.contains(':') { format!("[{}]", flow.host) } else { flow.host.clone() };
+            if item(ui, false, icon::SCOPE, "Add host to scope").clicked() {
+                chosen = Some(Picked::Scope(host.clone()));
+            }
+            if item(ui, false, icon::CLOSE, "Leave host out").clicked() {
+                chosen = Some(Picked::Scope(format!("!{host}")));
+            }
+            ui.separator();
             if item(ui, false, icon::COPY, "Copy address").clicked() {
                 chosen = Some(Picked::Copy(flow.url()));
             }
@@ -494,7 +521,10 @@ impl Table {
         picked
     }
 
-    fn nothing(&mut self, ui: &mut Ui, filtered: bool) {
+    fn nothing(&mut self, ui: &mut Ui, filtered: bool) -> Option<Picked> {
+        let mut picked = None;
+        // Only the scope hides them.
+        let scoped = filtered && !self.is_filtered() && self.query.scope.is_some();
         let rect = ui.available_rect_before_wrap();
         let t = since_shown(ui.ctx(), Id::new("no flows"), 0.24);
         depths(ui, rect);
@@ -503,7 +533,14 @@ impl Table {
             ui.vertical_centered(|ui| {
                 ui.add_space((rect.height() * 0.3).min(150.0));
                 let c = colors(ui);
-                if filtered {
+                if scoped {
+                    ui.label(RichText::new(icon::SCOPE).size(26.0).color(c.soft));
+                    ui.label(RichText::new("Nothing in scope yet").family(bold()).size(16.0));
+                    soft(ui, "Traffic to other addresses is hidden.");
+                    if button(ui, Look::Plain, "", "Show everything").clicked() {
+                        picked = Some(Picked::Everything);
+                    }
+                } else if filtered {
                     ui.label(RichText::new(icon::SEARCH).size(26.0).color(c.soft));
                     ui.label(RichText::new("No flow matches").family(bold()).size(16.0));
                     soft(ui, "Try fewer letters, or show everything again.");
@@ -517,6 +554,7 @@ impl Table {
                 }
             });
         });
+        picked
     }
 }
 

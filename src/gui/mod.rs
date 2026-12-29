@@ -33,8 +33,9 @@ use crate::{
     browser::{self, Offer},
     pcap,
     proxy::{DEFAULT_LISTEN, Mode, Proxy, Target},
+    scope::Scope,
     send,
-    store::{ON_CHANGE, changed, joined},
+    store::{ON_CHANGE, changed, joined, warn},
 };
 use detail::{Detail, Share, Start};
 use dialogs::{Devices, Dialog, Form, Said};
@@ -161,13 +162,23 @@ pub fn run(
     if let Some(problem) = problem {
         app.notices.say("start", Tone::Bad, problem);
     }
+    // A project that keeps nothing is emptied when the window closes, and when it opens, for what a crash left.
+    let proxy = app.proxy.clone();
+    let discard = move || {
+        if !proxy.store.keeps()
+            && let Err(e) = proxy.store.clear()
+        {
+            warn(format!("the recorded traffic could not be deleted: {e}"));
+        }
+    };
+    discard();
     let gui = Gui::new(app);
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([600.0, 400.0])
         .with_icon(theme::window_icon());
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(
+    let done = eframe::run_native(
         "SharkHook",
         options,
         Box::new(move |cc| {
@@ -178,7 +189,9 @@ pub fn run(
             let _ = ON_CHANGE.set(Box::new(move || ctx.request_repaint_after(Duration::from_millis(60))));
             Ok(Box::new(gui))
         }),
-    )
+    );
+    discard();
+    done
 }
 
 /// A double-clicked Windows program gets its own console window; close it.
@@ -239,16 +252,56 @@ impl App {
         }
     }
 
-    /// Starts the test browser, or finds out what can be downloaded when there is none.
-    fn open_browser(&self, addr: SocketAddr) {
+    /// Changes the scope and keeps it with the project.
+    fn change_scope(&self, change: impl FnOnce(&mut Scope)) {
+        let mut scope = self.proxy.scope.lock().unwrap();
+        change(&mut scope);
+        if let Err(e) = scope.save(&self.proxy.store.dir) {
+            self.notices.say("scope", Tone::Bad, format!("The scope could not be saved: {e}"));
+        }
+    }
+
+    /// Switches the proxy on or off. Off, everything waiting is sent on and nothing more is looked at.
+    fn set_proxy(&self, on: bool, was: Option<SocketAddr>) {
+        self.proxy.store.recording.send_replace(on);
+        if !on {
+            release(&mut self.proxy.intercept.lock().unwrap());
+            // Connections holding a message look again, and send it on.
+            for listener in self.proxy.listening.lock().unwrap().iter() {
+                listener.rules.send_modify(|_| {});
+            }
+            self.notices.say("listen", Tone::Info, "The proxy is off. Traffic passes through without being recorded.");
+        } else if self.proxy.http_addr().is_none() {
+            self.start_proxy(was);
+        } else {
+            self.notices.say("listen", Tone::Good, "The proxy is on.");
+        }
+    }
+
+    /// Starts the test browser, or finds out what can be downloaded when there is none. It works whether the proxy
+    /// is on or off: off, what it loads passes through unseen.
+    fn open_browser(&self) {
+        if self.proxy.http_addr().is_none() {
+            self.start_proxy(None);
+        }
+        let Some(addr) = self.proxy.http_addr() else { return };
         let notices = self.notices.clone();
         if let Some(program) = browser::find(&self.home) {
-            notices.say("browser", Tone::Good, "The browser is starting. What it loads appears in the list.");
+            let what = match self.proxy.store.is_recording() {
+                true => "What it loads appears in the list.",
+                false => "The proxy is off, so nothing it loads is recorded.",
+            };
+            notices.say("browser", Tone::Good, format!("The browser is starting. {what}"));
             let proxy = self.proxy.clone();
             // Not a runtime task: closing the window must not wait for the browser.
             std::thread::spawn(move || {
-                if let Err(e) = browser::run(&program, addr, &proxy.ca.key_hash(), &proxy.store.dir, &[]) {
-                    notices.say("browser", Tone::Bad, e.to_string());
+                match browser::run(&program, addr, &proxy.ca.key_hash(), &proxy.store.dir, &[]) {
+                    // What was logged in only as long as the browser was open is not any more.
+                    Ok(()) => {
+                        proxy.jar.lock().unwrap().end_session();
+                        changed();
+                    }
+                    Err(e) => notices.say("browser", Tone::Bad, e.to_string()),
                 }
             });
             return;
@@ -313,6 +366,13 @@ impl App {
             *text.lock().unwrap() = said;
             changed();
         });
+    }
+}
+
+/// Sends on every request that is being held.
+fn release(i: &mut crate::proxy::Intercept) {
+    for held in i.held.drain(..) {
+        let _ = held.reply.send(Some(held.request));
     }
 }
 
@@ -397,40 +457,62 @@ impl Gui {
         let width = ui.available_width();
         let c = colors(ui);
         let (waiting, newest) = self.held_before;
-        let inline = width >= 860.0;
+        let inline = width >= 940.0;
         let mut on = false;
         ui.horizontal(|ui| {
             let now = self.app.proxy.http_addr();
             self.proxy_was = now.or(self.proxy_was);
-            match now {
-                Some(addr) => {
-                    let tip = "The proxy is listening here. Click to copy the address.";
-                    if choice(ui, true, icon::TCP, &addr.to_string()).on_hover_text(tip).clicked() {
-                        ui.ctx().copy_text(addr.to_string());
-                        self.app.notices.say("copy", Tone::Good, format!("Copied {addr}."));
-                    }
-                    let text = if width < 600.0 { "Browser" } else { "Open test browser" };
-                    let tip = "A separate browser that already uses this proxy and trusts its certificate";
-                    if button(ui, Look::Primary, icon::BROWSER, text).on_hover_text(tip).clicked() {
-                        self.app.open_browser(addr);
-                    }
-                }
-                None => {
-                    ui.label(RichText::new(format!("{}  No proxy", icon::BAD)).color(c.bad))
-                        .on_hover_text("Apps and the test browser cannot reach SharkHook until it runs.");
-                    if button(ui, Look::Primary, icon::START, "Start proxy").clicked() {
-                        self.app.start_proxy(self.proxy_was);
-                    }
+            let recording = self.app.proxy.store.is_recording();
+            // On means that something listens and that what passes is looked at.
+            let mut running = recording && now.is_some();
+            let text = match (width < 600.0, running) {
+                (true, _) => "Proxy",
+                (false, true) => "Proxy on",
+                (false, false) => "Proxy off",
+            };
+            let tip = "Off: traffic passes straight through. Nothing is decrypted, recorded or held, and the test \
+                       browser keeps working.";
+            if switch(ui, &mut running, c.accent, text).on_hover_text(tip).changed() {
+                self.app.set_proxy(running, self.proxy_was);
+            }
+            if let Some(addr) = now {
+                let tip = "The proxy is listening here. Click to copy the address.";
+                // A narrow window with something waiting has room for the port only.
+                let short = waiting > 0 && width < 640.0;
+                let text = if short { format!(":{}", addr.port()) } else { addr.to_string() };
+                if choice(ui, running, icon::TCP, &text).on_hover_text(tip).clicked() {
+                    ui.ctx().copy_text(addr.to_string());
+                    self.app.notices.say("copy", Tone::Good, format!("Copied {addr}."));
                 }
             }
+            let text = if width < 600.0 { "Browser" } else { "Open test browser" };
+            let tip = "A separate browser that already uses this proxy and trusts its certificate";
+            if button(ui, Look::Primary, icon::BROWSER, text).on_hover_text(tip).clicked() {
+                self.app.open_browser();
+            }
             ui.add_space(8.0);
-            on = self.hold(ui, if width < 600.0 { "Hold" } else { "Hold requests" });
+            ui.add_enabled_ui(recording, |ui| {
+                on = self.hold(ui, if width < 600.0 { "Hold" } else { "Hold requests" });
+            });
             if on && inline {
-                self.hold_filter(ui, 220.0);
+                self.hold_filter(ui, if waiting > 0 { 150.0 } else { 220.0 });
             }
             if waiting > 0 && held::sign(ui, waiting, newest).clicked() {
                 (self.show_held, self.inside) = (true, true);
             }
+            // What is looked at and what stays: also before there is any traffic.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tip = "Delete the recorded traffic, or keep none after closing";
+                if button(ui, Look::Quiet, icon::DROP, "").on_hover_text(tip).clicked() {
+                    self.dialog = Some(Dialog::Logs);
+                }
+                let scoped = self.app.proxy.scope.lock().unwrap().len() > 0;
+                let text = if ui.available_width() < 100.0 { "" } else { "Scope" };
+                let tip = "Which addresses are listed, held and recorded";
+                if choice(ui, scoped, icon::SCOPE, text).on_hover_text(tip).clicked() {
+                    self.open_scope();
+                }
+            });
         });
         if on && !inline {
             self.hold_filter(ui, width);
@@ -451,6 +533,9 @@ impl Gui {
         if add(ui, icon::ANDROID, "Android", "Capture a phone or tablet over USB") {
             self.dialog = Some(Dialog::Android);
         }
+        if add(ui, icon::COOKIE, "Cookies", "The session cookies that are added to requests sent from here") {
+            self.dialog = Some(Dialog::Cookies);
+        }
     }
 
     fn hold(&mut self, ui: &mut Ui, text: &str) -> bool {
@@ -459,11 +544,14 @@ impl Gui {
         let hint =
             "Web requests wait here until you forward, edit or drop them. Switching this off sends on all that wait.";
         if switch(ui, &mut i.on, hold, text).on_hover_text(hint).changed() && !i.on {
-            for held in i.held.drain(..) {
-                let _ = held.reply.send(Some(held.request));
-            }
+            release(&mut i);
         }
         i.on
+    }
+
+    fn open_scope(&mut self) {
+        let typed = self.app.proxy.scope.lock().unwrap().text().to_string();
+        self.dialog = Some(Dialog::Scope(typed));
     }
 
     fn hold_filter(&mut self, ui: &mut Ui, width: f32) {
@@ -492,7 +580,7 @@ impl Gui {
                 ui.label(RichText::new(format!("{}  {holding} holding messages", icon::HOLD)).size(13.0).color(c.hold));
             }
             let all = self.app.proxy.store.flows().len();
-            let flows = match self.table.is_filtered() {
+            let flows = match self.table.is_partial() {
                 true => format!("{} of {} flows", thousands(self.table.shown()), thousands(all)),
                 false => format!("{} flow{}", thousands(all), if all == 1 { "" } else { "s" }),
             };
@@ -522,7 +610,8 @@ impl Gui {
     }
 
     fn list(&mut self, ui: &mut Ui) {
-        match self.table.show(ui, &self.app.proxy.store, self.selected) {
+        let scope = self.app.proxy.scope.lock().unwrap().clone();
+        match self.table.show(ui, &self.app.proxy.store, &scope, self.selected) {
             Some(Picked::Open(id)) => {
                 self.select(id);
                 self.inside = true;
@@ -541,6 +630,11 @@ impl Gui {
                 ui.ctx().copy_text(text);
                 self.app.notices.say("copy", Tone::Good, "Copied the address.");
             }
+            Some(Picked::Scope(line)) => {
+                self.app.change_scope(|s| s.add(&line));
+                self.open_scope();
+            }
+            Some(Picked::Everything) => self.app.change_scope(|s| s.hide = false),
             None => {}
         }
     }
@@ -617,14 +711,7 @@ impl Gui {
             false
         } else {
             match detail::welcome(ui, &self.app) {
-                Some(Start::Browser) => match self.app.proxy.http_addr() {
-                    Some(addr) => self.app.open_browser(addr),
-                    None => self.app.notices.say(
-                        "browser",
-                        Tone::Bad,
-                        "The proxy is not running. Press \"Start proxy\" first.",
-                    ),
-                },
+                Some(Start::Browser) => self.app.open_browser(),
                 Some(Start::Certificate) => self.dialog = Some(Dialog::Certificate),
                 Some(Start::Listener) => self.dialog = Some(Dialog::Listener(Form::default())),
                 None => {}
@@ -825,6 +912,9 @@ impl Gui {
                 self.dialog = Some(open);
             }
         }
+        if self.selected.is_some_and(|id| self.app.proxy.store.was_cleared(id)) {
+            (self.selected, self.inside) = (None, false);
+        }
         self.app.notices.show(ctx, below);
         self.typing = ctx.text_edit_focused();
     }
@@ -848,6 +938,8 @@ mod tests {
         time: f64,
         /// What the next frame gets.
         events: Vec<egui::Event>,
+        /// What was put on the clipboard.
+        copied: Vec<String>,
         _runtime: tokio::runtime::Runtime,
     }
 
@@ -877,7 +969,7 @@ mod tests {
             };
             let ctx = Context::default();
             theme::install(&ctx);
-            Rig { gui: Gui::new(app), ctx, size, time: 1.0, events: Vec::new(), _runtime: runtime }
+            Rig { gui: Gui::new(app), ctx, size, time: 1.0, events: Vec::new(), copied: Vec::new(), _runtime: runtime }
         }
 
         fn flow(&self, flow: Flow, up: &[u8], down: &[u8]) -> u64 {
@@ -900,6 +992,11 @@ mod tests {
                     RawInput { events, screen_rect, time: Some(self.time), focused: true, ..RawInput::default() };
                 let mut output = self.ctx.run_ui(input, |ui| self.gui.draw(ui));
                 output.textures_delta.clear();
+                for command in &output.platform_output.commands {
+                    if let egui::OutputCommand::CopyText(text) = command {
+                        self.copied.push(text.clone());
+                    }
+                }
                 last = Some(output);
             }
             let last = last.unwrap();
@@ -967,6 +1064,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The whole of a message can be selected and copied, not one line of it.
+    #[test]
+    fn a_message_can_be_selected_across_lines_and_copied() {
+        let mut rig = Rig::new("copy", vec2(1280.0, 800.0));
+        let flow = Flow { kind: "http".into(), host: "a.test".into(), port: 80, status: 200, ..Flow::default() };
+        let flow = Flow { method: "GET".into(), path: "/".into(), ..flow };
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\none\ntwo";
+        let id = rig.flow(flow, b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n", response);
+        rig.gui.select(id);
+        let (shapes, _) = rig.settle();
+        let mut all = Vec::new();
+        shapes.into_iter().for_each(|s| flatten(s.shape, s.clip_rect, &mut all));
+        let text = all.iter().find_map(|(s, _)| match s {
+            Shape::Text(t) if t.galley.text().starts_with("HTTP/1.1 200") => Some(t),
+            _ => None,
+        });
+        let text = text.expect("the response is one piece of text");
+        let line = |n: usize| text.pos + text.galley.rows[n].rect().left_center().to_vec2();
+        let (from, to) = (line(0) + vec2(0.5, 0.0), line(3) + vec2(400.0, 0.0));
+        let press = |pos, pressed| {
+            let (button, modifiers) = (egui::PointerButton::Primary, Modifiers::NONE);
+            egui::Event::PointerButton { pos, button, pressed, modifiers }
+        };
+        for events in [vec![egui::Event::PointerMoved(from), press(from, true)], vec![egui::Event::PointerMoved(to)]] {
+            rig.events = events;
+            rig.settle();
+        }
+        rig.events = vec![press(to, false), egui::Event::Copy];
+        rig.settle();
+        assert_eq!(rig.copied.pop().as_deref(), Some("HTTP/1.1 200 OK\nContent-Length: 7\n\none"));
+        let (pressed, repeat, modifiers) = (true, false, Modifiers::COMMAND);
+        rig.events = vec![egui::Event::Key { key: Key::A, physical_key: None, pressed, repeat, modifiers }];
+        rig.events.push(egui::Event::Copy);
+        rig.settle();
+        assert_eq!(rig.copied.pop().as_deref(), Some("HTTP/1.1 200 OK\nContent-Length: 7\n\none\ntwo"));
     }
 
     fn flatten(shape: Shape, clip: Rect, out: &mut Vec<(Shape, Rect)>) {
@@ -1059,12 +1193,35 @@ mod tests {
         rig.settle();
         assert_eq!(rig.gui.tool, Tool::Repeater, "what is handed over opens its tool");
         rig.gui.tool = Tool::Proxy;
-        let rest = [Dialog::Certificate, Dialog::Android, Dialog::Help, Dialog::Browser(Offer::example())];
+        let cookies = b"HTTP/1.1 200 OK\r\nSet-Cookie: session=0123456789abcdef0123456789abcdef0123456789abcdef; \
+                        Max-Age=600\r\nSet-Cookie: theme=dark\r\n\r\n";
+        rig.gui.app.proxy.hear(&target, request.as_bytes(), cookies);
+        let typed = "api.example.com\n!api.example.com/health\nnot a line".to_string();
+        let rest = [
+            Dialog::Certificate,
+            Dialog::Android,
+            Dialog::Help,
+            Dialog::Browser(Offer::example()),
+            Dialog::Scope(typed),
+            Dialog::Logs,
+            Dialog::Cookies,
+        ];
         for dialog in rest.into_iter().chain(Form::each().map(Dialog::Listener)) {
             rig.gui.dialog = Some(dialog);
             rig.check("dialog", &mut wrong);
         }
         rig.gui.dialog = None;
+
+        // With a scope that hides everything, and with the proxy off.
+        rig.gui.app.change_scope(|s| s.set("nothing.invalid"));
+        rig.check("nothing in scope", &mut wrong);
+        rig.gui.app.change_scope(|s| s.set(""));
+        rig.gui.app.set_proxy(false, None);
+        rig.gui.tool = Tool::Proxy;
+        rig.gui.inside = false;
+        rig.check("proxy off", &mut wrong);
+        rig.gui.app.set_proxy(true, None);
+        rig.gui.app.notices.clear("listen");
 
         {
             let mut i = rig.gui.app.proxy.intercept.lock().unwrap();

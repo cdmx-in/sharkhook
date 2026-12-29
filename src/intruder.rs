@@ -782,7 +782,12 @@ impl Job {
 
     async fn one(&self, proxy: &Proxy, n: u64, kept: &mut send::Kept) {
         let slots = self.slots(n);
-        let request = self.request(&slots);
+        let mut request = self.request(&slots);
+        // With the jar's cookies, unless a cookie is what is being tried.
+        let tried = |l: &str| l.contains(MARK) && l.split_once(':').is_some_and(|h| h.0.eq_ignore_ascii_case("cookie"));
+        if !self.config.template.lines().any(tried) {
+            request = proxy.with_cookies(&self.config.target, &request).unwrap_or(request);
+        }
         let payloads = match self.config.attack {
             // One payload says it all.
             Attack::Sniper | Attack::Ram => slots.iter().flatten().take(1).map(|s| (*s).to_string()).collect(),

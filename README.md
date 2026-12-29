@@ -45,7 +45,7 @@ and Windows, with a window and a command line.
 | <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Decoders** | A field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, ADB (Android Debug Bridge) with its shell and file streams, JSON, form data, gzip, deflate, Brotli and Zstandard. |
 | <img src="docs/art/hold.svg" width="20" height="20" alt="" align="top"> | **Hold** | Stop a request, edit it, then forward or drop it. On TCP, TLS and UDP flows, hold and edit binary messages in either direction, as hex or as Protocol Buffers fields. |
 | <img src="docs/art/resend.svg" width="20" height="20" alt="" align="top"> | **Resend** | Send a recorded request again, with changes. |
-| <img src="docs/art/resend.svg" width="20" height="20" alt="" align="top"> | **Repeater** | Change a request, send it, read the answer, as often as you like. Each tab keeps its history. |
+| <img src="docs/art/resend.svg" width="20" height="20" alt="" align="top"> | **Repeater** | Change a request, send it, read the answer, as often as you like. Redirects are followed, the app's session cookies are added so that requests are logged in, and each tab keeps its history. |
 | <img src="docs/art/forward.svg" width="20" height="20" alt="" align="top"> | **Intruder** | Send one request many times with payloads in marked places, and sort the answers to find the odd one. [How](docs/intruder.md) |
 | <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Decoder and Comparer** | Encode, decode and hash in steps; see two messages line by line. |
 | <img src="docs/art/cli.svg" width="20" height="20" alt="" align="top"> | **For AI assistants** | `sharkhook mcp` lets an assistant read the flows and send requests, to the hosts you allow. [How](docs/intruder.md#ai-assistants-mcp) |
@@ -100,6 +100,16 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 
 - The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder** and **Comparer**. Right-click a
   flow to send it to one, or to copy it as a `curl` command.
+- The **Proxy** switch turns recording off and on. Off, traffic passes straight through: nothing is decrypted,
+  recorded or held, and the test browser keeps working.
+- **Scope** takes the addresses you care about, one a line: `api.example.com`, `*.example.com`,
+  `https://example.com/shop/`, and `!` in front to leave one out. Only those are listed and held, and, if you say so,
+  recorded. Right-click a flow to add or leave out its host.
+- The bin beside it deletes what was recorded, or sets SharkHook to keep nothing after closing.
+- Requests and responses are text you can select across lines; the button above each copies all of it.
+- **Cookies**, at the top right, lists the session cookies seen through the proxy. Repeater and Intruder add them to the
+  requests they belong to. They are kept in memory only, and those that last as long as the browser go when the test
+  browser closes.
 - **Hold requests** makes each request wait for you, all of them or only addresses with a certain text. What waits is
   orange, and nothing else is.
 - **Listeners**, at the bottom, are the addresses apps connect to. **Add a listener** covers everything in the
@@ -323,8 +333,8 @@ sharkhook --help              Everything else
 ## <img src="docs/art/data.svg" width="24" height="24" alt="" align="top"> Your data
 
 > [!IMPORTANT]
-> Flows are stored in `~/.sharkhook/project` (change with `--project`). They hold passwords, cookies and tokens, as
-> do `.pcap` exports. An AI assistant connected with `sharkhook mcp` can read them, and what it reads goes to the
+> Flows are stored in `~/.sharkhook/project` (change with `--project`) until you delete them, or only while the window
+> is open if you choose so under the bin button. They hold passwords, cookies and tokens, as do `.pcap` exports. An AI assistant connected with `sharkhook mcp` can read them, and what it reads goes to the
 > company that runs its model. The certificate authority is made on your machine; keep `~/.sharkhook/ca.key` private, and
 > remove the certificate from your trust store when you are done with it.
 >

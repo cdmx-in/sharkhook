@@ -148,6 +148,21 @@ fn rows<'a>(nodes: &'a [Node], depth: usize, key: u64, turned: &HashSet<u64>, ou
     }
 }
 
+/// The whole tree as text, open or not.
+fn outline(nodes: &[Node]) -> String {
+    fn add(nodes: &[Node], depth: usize, out: &mut String) {
+        for node in nodes {
+            out.extend(std::iter::repeat_n("  ", depth));
+            out.push_str(&node.label);
+            out.push('\n');
+            add(&node.children, depth + 1, out);
+        }
+    }
+    let mut out = String::new();
+    add(nodes, 0, &mut out);
+    out
+}
+
 /// Bytes as numbers and text. Half as many in a line when there is little room.
 pub fn hex(ui: &mut Ui, data: &[u8], field: Option<&Range<usize>>, jump: bool) {
     let c = colors(ui);
@@ -293,6 +308,10 @@ impl Fields {
                         ui.ctx().copy_text(row.node.label.clone());
                         ui.close();
                     }
+                    if item(ui, false, icon::COPY, "Copy all fields").clicked() {
+                        ui.ctx().copy_text(outline(nodes));
+                        ui.close();
+                    }
                 });
             }
         });
@@ -327,7 +346,16 @@ impl Tree {
             if top {
                 fields.show(ui, &part.nodes, salt);
             } else {
-                bytes.show(ui, |ui| hex(ui, &part.data, fields.chosen.as_ref(), jump));
+                bytes.show(ui, |ui| {
+                    let corner = ui.max_rect().right_top();
+                    hex(ui, &part.data, fields.chosen.as_ref(), jump);
+                    let at = Rect::from_min_size(corner - vec2(44.0, 0.0), vec2(32.0, 32.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+                        if button(ui, Look::Quiet, icon::COPY, "").on_hover_text("Copy all of these bytes").clicked() {
+                            ui.ctx().copy_text(message::hex_text(&part.data));
+                        }
+                    });
+                });
             }
         });
         self.jump = std::mem::take(&mut self.fields.jump);

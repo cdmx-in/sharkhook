@@ -55,6 +55,8 @@ pub mod icon {
     pub const HEX: &str = "\u{ee60}";
     pub const KEYBOARD: &str = "\u{e2d8}";
     pub const FILTER: &str = "\u{e268}";
+    pub const COOKIE: &str = "\u{e6ca}";
+    pub const SCOPE: &str = "\u{e1d6}";
 }
 
 pub struct Colors {

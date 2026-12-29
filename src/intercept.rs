@@ -316,7 +316,8 @@ impl<'a> Gate<'a> {
     }
 
     pub fn holds(&self) -> bool {
-        self.rules.borrow().holds(self.rec.from_client)
+        // A flow that is not recorded (id 0) is not held, and nothing is while the proxy is off.
+        self.flow != 0 && self.store.is_recording() && self.rules.borrow().holds(self.rec.from_client)
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -366,8 +367,9 @@ impl<'a> Gate<'a> {
             return None;
         };
         let from_client = self.rec.from_client;
+        let store = self.store;
         let off = async {
-            let _ = self.rules.wait_for(|r| !r.holds(from_client)).await;
+            let _ = self.rules.wait_for(|r| !r.holds(from_client) || !store.is_recording()).await;
         };
         let verdict = tokio::select! {
             biased;

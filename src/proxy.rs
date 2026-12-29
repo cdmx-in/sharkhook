@@ -30,8 +30,10 @@ use tokio_rustls::{
 
 use crate::{
     ca::Ca,
+    cookies::{self, Jar},
     dns::Names,
     intercept::{EDITED, Framing, Gate, Queue, RULES, Rules, Switch, pipe, rules_here},
+    scope::Scope,
     store::{Flow, Rec, Store, changed, warn},
     transparent::{self, canonical},
     wire::{Body, Head, bad, framing, read_head, relay},
@@ -140,6 +142,10 @@ pub struct Proxy {
     pub store: Store,
     pub ca: Ca,
     pub intercept: Mutex<Intercept>,
+    /// The addresses that are listed, held and recorded.
+    pub scope: Mutex<Scope>,
+    /// The cookies of the apps that go through here, for the requests sent from here.
+    pub jar: Mutex<Jar>,
     /// Messages held on TCP, TLS and UDP flows.
     pub messages: Queue,
     pub listening: Mutex<Vec<Listening>>,
@@ -324,6 +330,7 @@ async fn response<R, W>(
     flow: &mut Flow,
     rec: &Rec,
     to_the_end: bool,
+    heard: &(dyn Fn(&Flow, &Head) + Sync),
 ) -> io::Result<bool>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -339,6 +346,8 @@ where
             continue;
         }
         flow.status = status;
+        // Before the answer has all arrived: a request sent right after it needs its cookies.
+        heard(flow, &head);
         let (body, odd) = framing(&head, Some(&flow.method));
         // An upgraded connection (WebSocket) is passed through as it comes.
         let raw = status == 101 || to_the_end;
@@ -364,6 +373,8 @@ impl Proxy {
             tls_config.dangerous().set_certificate_verifier(Arc::new(AcceptAny(algorithms)));
         }
         Proxy {
+            scope: Mutex::new(Scope::load(&store.dir)),
+            jar: Mutex::default(),
             store,
             ca,
             intercept: Mutex::default(),
@@ -529,8 +540,13 @@ impl Proxy {
     }
 
     pub fn stream_flow(&self, kind: &str, t: &Target, note: String) -> io::Result<(Flow, Rec, Rec)> {
-        let (id, up, down) = self.store.new_flow()?;
-        let flow = Flow { id, kind: kind.into(), host: t.host.clone(), port: t.port, note, ..Flow::default() };
+        let mut flow = Flow { kind: kind.into(), host: t.host.clone(), port: t.port, note, ..Flow::default() };
+        // What is held is shown, so it is kept, whatever the scope says.
+        let held = rules_here();
+        let held = held.borrow().from_client || held.borrow().from_server;
+        let keep = held || self.scope.lock().unwrap().records(&flow);
+        let (id, up, down) = self.store.new_flow_if(keep)?;
+        flow.id = id;
         Ok((flow, up, down))
     }
 
@@ -730,8 +746,22 @@ impl Proxy {
         }
     }
 
+    /// The proxy is off: bytes go both ways untouched, until it is switched on. The client then connects again, and
+    /// is looked at.
+    async fn pass(&self, mut client: BufReader<TcpStream>, t: &Target) -> io::Result<()> {
+        let (mut server, _) = self.connect(t, Vec::new()).await?;
+        let mut on = self.store.recording.subscribe();
+        tokio::select! {
+            done = tokio::io::copy_bidirectional(&mut client, &mut server) => done.map(drop),
+            _ = on.wait_for(|on| *on) => Ok(()),
+        }
+    }
+
     /// After CONNECT or SOCKS: the client's first byte tells TLS, HTTP and other protocols apart.
     async fn tunnel(&self, mut client: BufReader<TcpStream>, t: Target) -> io::Result<()> {
+        if !self.store.is_recording() {
+            return self.pass(client, &t).await;
+        }
         if let Some(server) = self.server_first(&mut client, &t).await {
             return self.join(Box::new(client), server, t, "tcp").await;
         }
@@ -804,9 +834,12 @@ impl Proxy {
         rx.await.unwrap_or(None)
     }
 
-    fn wants(&self, url: &str) -> bool {
+    fn wants(&self, flow: &Flow) -> bool {
+        if !self.store.is_recording() || !self.scope.lock().unwrap().allows(flow) {
+            return false;
+        }
         let i = self.intercept.lock().unwrap();
-        i.on && i.held.len() < MAX_WAITING && url.contains(&i.filter)
+        i.on && i.held.len() < MAX_WAITING && flow.url().contains(&i.filter)
     }
 
     /// One request and its response.
@@ -834,10 +867,15 @@ impl Proxy {
             ..Flow::default()
         };
 
+        // What the app holds, before anything is edited here.
+        let heard = self.store.is_recording() && self.scope.lock().unwrap().allows(&flow);
+        if heard {
+            self.jar.lock().unwrap().sent(&flow, &head);
+        }
         let mut request = head.0;
         let mut dropped = false;
         let small = matches!(body, Body::None) || matches!(body, Body::Len(n) if n <= MAX_HELD);
-        if !odd && !upgrade && small && self.wants(&flow.url()) {
+        if !odd && !upgrade && small && self.wants(&flow) {
             let head = Head(request.clone());
             if head.has_token("expect", "100-continue") {
                 w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
@@ -860,7 +898,8 @@ impl Proxy {
             }
         }
 
-        let (id, up_rec, down_rec) = self.store.new_flow()?;
+        let keep = self.scope.lock().unwrap().records(&flow);
+        let (id, up_rec, down_rec) = self.store.new_flow_if(keep)?;
         flow.id = id;
         if dropped {
             up_rec.write(&request)?;
@@ -914,7 +953,12 @@ impl Proxy {
                 Ok::<_, io::Error>(())
             };
             // Outside a tunnel the client's next request may be for another server, so it stops at one answer.
-            let down = response(&self.store, ur, w, &mut flow, &down_rec, odd && in_tunnel);
+            let hear = |flow: &Flow, head: &Head| {
+                if heard {
+                    self.jar.lock().unwrap().received(flow, head, cookies::now());
+                }
+            };
+            let down = response(&self.store, ur, w, &mut flow, &down_rec, odd && in_tunnel, &hear);
             tokio::pin!(up, down);
             // The server may answer before the body has been sent (100 Continue, an early error).
             tokio::select! {
@@ -943,7 +987,8 @@ impl Proxy {
             }
             Err(e) => {
                 *upstream = None;
-                if self.store.get(id).is_none() {
+                // With no status yet, no answer has gone to the client.
+                if flow.status == 0 {
                     flow.note = format!("failed: {e}");
                     self.store.add(flow);
                     reply(w, "502 Bad Gateway", "text/plain", &format!("SharkHook: {e}\n")).await?;
@@ -973,7 +1018,7 @@ impl Proxy {
                 w.flush().await
             }
             .await;
-            let answer = response(&self.store, &mut r, &mut sink, &mut flow, &down, odd).await;
+            let answer = response(&self.store, &mut r, &mut sink, &mut flow, &down, odd, &|_, _| {}).await;
             // The server may refuse the body and still have answered.
             if answer.is_err() { sent.and(answer) } else { answer }
         };
@@ -1133,6 +1178,77 @@ mod tests {
         let t = Target { host: "localhost".into(), port, tls: false, ip: Some(Ipv4Addr::LOCALHOST.into()) };
         assert!(REMOTE.scope(true, proxy.connect(&t, Vec::new())).await.is_err());
         assert!(REMOTE.scope(false, proxy.connect(&t, Vec::new())).await.is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sends one request through the proxy and returns what came back.
+    async fn through(proxy: SocketAddr, request: &str) -> String {
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut got = vec![0; 4096];
+        let n = client.read(&mut got).await.unwrap();
+        String::from_utf8_lossy(&got[..n]).into_owned()
+    }
+
+    #[tokio::test]
+    async fn off_and_out_of_scope_pass_unrecorded_and_a_login_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-passing-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false));
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = server.local_addr().unwrap();
+        // Answers each request with a new cookie, and says back what it was sent.
+        tokio::spawn(async move {
+            loop {
+                let (mut peer, _) = server.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 4096];
+                    while let Ok(n @ 1..) = peer.read(&mut buf).await {
+                        let said = &buf[..n];
+                        let head =
+                            format!("HTTP/1.1 200 OK\r\nSet-Cookie: sid=new; Path=/\r\nContent-Length: {n}\r\n\r\n");
+                        peer.write_all(&[head.as_bytes(), said].concat()).await.unwrap();
+                    }
+                });
+            }
+        });
+        let listening = proxy.listen("127.0.0.1:0", Mode::Http).unwrap();
+        let get = |path: &str| format!("GET http://{at}{path} HTTP/1.1\r\nHost: {at}\r\nCookie: lang=en\r\n\r\n");
+
+        proxy.store.recording.send_replace(false);
+        assert!(through(listening, &get("/off")).await.contains("GET /off "));
+        // CONNECT is a plain pipe then: nothing is read as TLS or HTTP, so no certificate of ours is involved.
+        let mut client = TcpStream::connect(listening).await.unwrap();
+        client.write_all(format!("CONNECT {at} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        let mut buf = vec![0; 4096];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 200 "));
+        client.write_all(b"\x16\x03\x01 not really").await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(buf[..n].ends_with(b"\x16\x03\x01 not really"));
+        assert!(proxy.store.flows().is_empty());
+        assert_eq!(proxy.jar.lock().unwrap().list(cookies::now()).count(), 0);
+        // Switched on, the pipe ends, so that the client comes again and is looked at.
+        proxy.store.recording.send_replace(true);
+        assert_eq!(timeout(Duration::from_secs(5), client.read(&mut buf)).await.unwrap().unwrap(), 0);
+
+        proxy.scope.lock().unwrap().set(&format!("!{}/private", at.ip()));
+        proxy.scope.lock().unwrap().record_only = true;
+        assert!(through(listening, &get("/private")).await.contains("GET /private "));
+        assert!(proxy.store.flows().is_empty());
+        assert!(through(listening, &get("/login")).await.contains("GET /login "));
+        assert_eq!(proxy.store.flows().len(), 1);
+
+        // A request sent from here is logged in as the app is.
+        let target = Target { host: at.ip().to_string(), port: at.port(), tls: false, ip: None };
+        let sent = proxy.with_cookies(&target, b"GET /me HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(sent, b"GET /me HTTP/1.1\r\nCookie: lang=en; sid=new\r\n\r\n");
+        assert!(proxy.with_cookies(&target, b"GET /private HTTP/1.1\r\n\r\n").is_none(), "out of scope");
+
+        proxy.store.clear().unwrap();
+        assert!(proxy.store.flows().is_empty());
+        let left =
+            std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "cap"));
+        assert_eq!(left.count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

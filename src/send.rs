@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use crate::{
-    decode,
+    cookies, decode,
     proxy::{Io, Proxy, Target, authority},
     store::{Flow, clean},
     wire::{Body, Head, bad, chunk_size, framing, read_head, relay},
@@ -168,6 +168,108 @@ pub fn curl(target: &Target, request: &[u8]) -> String {
     out
 }
 
+/// A request's address as the scope and the cookie jar read it.
+pub fn flow_of(target: &Target, request: &[u8]) -> Flow {
+    let line = request.split(|&b| b == b'\r' || b == b'\n').next().unwrap_or_default();
+    let line = String::from_utf8_lossy(line);
+    let path = line.split(' ').nth(1).unwrap_or("/").to_string();
+    let kind = if target.tls { "https" } else { "http" }.into();
+    Flow { kind, host: target.host.clone(), port: target.port, path, ..Flow::default() }
+}
+
+/// Where a `Location` header leads from a request for `path`: the server, and the path to ask it for.
+fn location(from: &Target, path: &str, to: &str) -> Option<(Target, String)> {
+    let to = to.split('#').next().unwrap_or_default().trim().replace(' ', "%20");
+    if to.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let absolute = |url: &str| {
+        let target = target(url).ok()?;
+        let rest = url.split_once("://")?.1;
+        let path = rest.find(['/', '?']).map_or("/", |i| &rest[i..]);
+        let slash = if path.starts_with('?') { "/" } else { "" };
+        Some((target, format!("{slash}{path}")))
+    };
+    let scheme = to.split_once(':').filter(|(s, _)| !s.is_empty() && !s.contains(['/', '?']));
+    let (server, joined) = if let Some((scheme, rest)) = scheme {
+        let scheme = scheme.to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "http" | "https") {
+            return None;
+        }
+        absolute(&format!("{scheme}:{rest}"))?
+    } else if to.starts_with("//") {
+        absolute(&format!("{}:{to}", if from.tls { "https" } else { "http" }))?
+    } else {
+        let base = path.split('?').next().unwrap_or_default();
+        let joined = match to.chars().next() {
+            None => path.to_string(),
+            Some('/') => to,
+            Some('?') => format!("{base}{to}"),
+            Some(_) => format!("{}/{to}", base.rsplit_once('/').map_or("", |b| b.0)),
+        };
+        (from.clone(), joined)
+    };
+    // Without `.` and `..`, as a browser asks.
+    let (path, query) = joined.find('?').map_or((joined.as_str(), ""), |i| joined.split_at(i));
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/').skip(1) {
+        match part {
+            "." => {}
+            ".." => drop(parts.pop()),
+            part => parts.push(part),
+        }
+    }
+    let folder = path.ends_with("/.") || path.ends_with("/..");
+    let slash = if folder && !parts.is_empty() { "/" } else { "" };
+    Some((server, format!("/{}{slash}{query}", parts.join("/"))))
+}
+
+/// The request that follows a redirect, made the way a browser makes it. `None` when the answer is no redirect, or
+/// leads somewhere that is not a web address.
+pub fn redirect(from: &Target, request: &[u8], answer: &[u8]) -> Option<(Target, Vec<u8>)> {
+    let head = Head(answer[..answer.windows(4).position(|w| w == b"\r\n\r\n")? + 4].to_vec());
+    let status = head.status();
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let end = request.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let (sent, body) = (std::str::from_utf8(&request[..end]).ok()?, &request[end + 4..]);
+    let mut lines = sent.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let (method, path) = (first.next()?, first.next()?);
+    let (to, path) = location(from, path, head.values("location").first()?)?;
+    let becomes_get = (status == 303 && method != "HEAD") || (matches!(status, 301 | 302) && method == "POST");
+    let elsewhere = (&to.host, to.port, to.tls) != (&from.host, from.port, from.tls);
+    let host = if to.host.contains(':') { format!("[{}]", to.host) } else { to.host.clone() };
+    let host = if to.port == if to.tls { 443 } else { 80 } { host } else { format!("{host}:{}", to.port) };
+    let mut out = format!("{} {path} HTTP/1.1\r\n", if becomes_get { "GET" } else { method });
+    for line in lines {
+        let name = line.split(':').next().unwrap_or_default().to_ascii_lowercase();
+        // What was meant for one server is not shown to another.
+        let secret = ["cookie", "authorization", "proxy-authorization", "origin", "referer"].contains(&name.as_str());
+        let of_body = ["content-length", "content-type", "content-encoding", "transfer-encoding", "expect"];
+        if (elsewhere && secret) || (becomes_get && of_body.contains(&name.as_str())) {
+            continue;
+        }
+        if name == "host" {
+            out += &format!("Host: {host}\r\n");
+        } else {
+            out += line;
+            out += "\r\n";
+        }
+    }
+    out += "\r\n";
+    let mut out = out.into_bytes();
+    if !becomes_get {
+        out.extend_from_slice(body);
+    }
+    // Cookies the answer sets go along: that is how a login leads to the page behind it.
+    let (asked, now) = (flow_of(from, request), cookies::now());
+    let set: Vec<_> = head.values("set-cookie").iter().filter_map(|l| cookies::parse(l, &asked, now)).collect();
+    let next = flow_of(&to, &out);
+    Some((to, cookies::follow(&set, &next, out, now)))
+}
+
 /// Where requests may go when a program asks for them: this machine, and the hosts named here. `*.a.test` stands
 /// for everything below `a.test`.
 #[derive(Default)]
@@ -256,6 +358,34 @@ fn one_chunked_body(mut rest: &[u8]) -> bool {
 }
 
 impl Proxy {
+    /// `request` with the jar's cookies for where it goes. `None` when the jar is off, the address is out of scope or
+    /// there is nothing to change.
+    pub fn with_cookies(&self, target: &Target, request: &[u8]) -> Option<Vec<u8>> {
+        let flow = flow_of(target, request);
+        if !self.scope.lock().unwrap().allows(&flow) {
+            return None;
+        }
+        let jar = self.jar.lock().unwrap();
+        if jar.off { None } else { jar.apply(&flow, request, cookies::now()) }
+    }
+
+    /// Takes the cookies an answer to a request sent from here sets or removes.
+    pub fn hear(&self, target: &Target, request: &[u8], answer: &[u8]) {
+        let flow = flow_of(target, request);
+        let Some(end) = answer.windows(4).position(|w| w == b"\r\n\r\n") else { return };
+        let allowed = self.scope.lock().unwrap().allows(&flow);
+        let mut jar = self.jar.lock().unwrap();
+        if allowed && !jar.off {
+            jar.received(&flow, &Head(answer[..end + 4].to_vec()), cookies::now());
+        }
+    }
+
+    /// Whether a redirect may be followed without asking: on the same server, or to an address the user's scope names.
+    pub fn may_follow(&self, from: &Target, to: &Target, request: &[u8]) -> bool {
+        let scope = self.scope.lock().unwrap();
+        from.host.eq_ignore_ascii_case(&to.host) || (scope.len() > 0 && scope.allows(&flow_of(to, request)))
+    }
+
     /// Sends `request` to `target` exactly as given, over the `kept` connection if it is still good.
     pub async fn send(&self, target: &Target, request: &[u8], kept: &mut Kept, wait: Duration) -> io::Result<Answer> {
         let first = Head(request.iter().take(128).copied().collect()).method();
@@ -311,14 +441,20 @@ impl Proxy {
         let body = if status == 101 { Body::None } else { body };
         let keep = !odd && body != Body::Close && head.keeps_alive(true) && status != 101;
         let mut bytes = head.0;
-        let left = wait.saturating_sub(started.elapsed());
+        let mut left = wait.saturating_sub(started.elapsed());
+        // Some servers redirect without saying how long the body is, then keep the connection open. There is nothing
+        // to wait for: what matters is in the head.
+        let endless = (300..400).contains(&status) && body == Body::Close;
+        if endless {
+            left = left.min(Duration::from_secs(1));
+        }
         let done = {
             let mut limited = (&mut io).take(MAX_ANSWER);
             timeout(left, relay(&mut limited, &mut bytes, body, None)).await
         };
         let complete = matches!(done, Ok(Ok(true)));
-        let cut = !complete || bytes.len() as u64 >= MAX_ANSWER;
-        if keep && !cut {
+        let cut = (!complete && !endless) || bytes.len() as u64 >= MAX_ANSWER;
+        if keep && !cut && complete {
             *kept = Some((target.clone(), io));
         }
         Ok(Answer { bytes, status, millis: started.elapsed().as_millis() as u64, cut })
@@ -376,6 +512,54 @@ mod tests {
         assert_eq!(read("https://[::1]:9"), expect("::1", 9, true));
         assert_eq!(read("ftp://a.test"), None);
         assert_eq!(address(&target("https://[::1]:9").unwrap()), "https://[::1]:9");
+    }
+
+    #[test]
+    fn a_redirect_is_followed_as_a_browser_would() {
+        let from = target("https://a.test").unwrap();
+        let post = b"POST /account/login HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\nAuthorization: x\r\n\
+                     Cookie: old=1\r\n\r\nu=1";
+        let answer = |status, more: &str| format!("HTTP/1.1 {status} Found\r\n{more}\r\n\r\n").into_bytes();
+        let go = |status, more: &str| {
+            let (to, next) = redirect(&from, post, &answer(status, more))?;
+            Some((address(&to), String::from_utf8(next).unwrap()))
+        };
+        // A login: POST becomes GET without its body, and takes the new cookie along.
+        let (to, next) =
+            go(302, "Location: home?tab=1#top\r\nSet-Cookie: sid=9; Path=/\r\nSet-Cookie: old=; Max-Age=0").unwrap();
+        assert_eq!(to, "https://a.test:443");
+        assert_eq!(
+            next,
+            "GET /account/home?tab=1 HTTP/1.1\r\nHost: a.test\r\nAuthorization: x\r\nCookie: sid=9\r\n\r\n"
+        );
+        // 307 keeps the request as it was. Another server gets neither password nor cookie.
+        let (to, next) = go(307, "Location: http://b.test:8000/x/../y").unwrap();
+        assert_eq!(to, "http://b.test:8000");
+        assert_eq!(next, "POST /y HTTP/1.1\r\nHost: b.test:8000\r\nContent-Length: 3\r\n\r\nu=1");
+        assert_eq!(go(301, "Location: //c.test").unwrap().0, "https://c.test:443");
+        for (status, location) in [(200, "/x"), (302, "myapp://done"), (302, "javascript:alert(1)")] {
+            assert!(go(status, &format!("Location: {location}")).is_none(), "{status} {location}");
+        }
+        assert!(go(302, "X: y").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_without_a_length_does_not_keep_the_sender_waiting() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = target(&format!("http://{}", server.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            let (mut peer, _) = server.accept().await.unwrap();
+            peer.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n").await.unwrap();
+            // And says no more, without closing.
+            std::future::pending::<()>().await;
+            drop(peer);
+        });
+        let dir = std::env::temp_dir().join(format!("sharkhook-redirect-{}", std::process::id()));
+        let store = crate::store::Store::open(&dir).unwrap();
+        let proxy = Proxy::new(store, crate::ca::Ca::load_or_create(&dir).unwrap(), false);
+        let answer = proxy.send(&at, b"GET / HTTP/1.1\r\n\r\n", &mut None, WAIT).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(answer.status == 302 && !answer.cut && answer.millis < 10_000);
     }
 
     #[test]

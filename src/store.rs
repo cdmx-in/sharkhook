@@ -12,12 +12,16 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use tokio::sync::watch;
+
 /// Bytes kept per flow. Traffic past this is still forwarded, and the flow is marked as cut.
 const MAX_KEPT: u64 = 16 * 1024 * 1024;
 /// Bytes kept per project, so that recording cannot fill the disk.
 const MAX_PROJECT: u64 = 10 * 1024 * 1024 * 1024;
 /// Bytes in front of each record: side, time, length.
 const RECORD_HEAD: u64 = 13;
+/// A project with this file keeps no flows after the window is closed.
+const DISCARD: &str = "keep-nothing";
 
 #[derive(Clone, Default)]
 pub struct Flow {
@@ -81,7 +85,9 @@ pub fn joined(chunks: &[Chunk], from_client: bool) -> Vec<u8> {
 }
 
 struct Capture {
-    file: fs::File,
+    /// `None` for a flow that is not kept.
+    file: Option<fs::File>,
+    on: watch::Receiver<bool>,
     room: u64,
     used: Arc<AtomicU64>,
     cut_mark: Option<PathBuf>,
@@ -97,6 +103,9 @@ pub struct Rec {
 impl Rec {
     pub fn write(&self, data: &[u8]) -> io::Result<()> {
         let mut c = self.capture.lock().unwrap();
+        if c.file.is_none() || !*c.on.borrow() {
+            return Ok(());
+        }
         let n = (data.len() as u64).min(c.room) as usize;
         // An empty datagram is a record too.
         if c.room > 0 {
@@ -105,7 +114,9 @@ impl Rec {
             record.extend(now_ms().to_le_bytes());
             record.extend((n as u32).to_le_bytes());
             record.extend(&data[..n]);
-            c.file.write_all(&record)?;
+            if let Some(file) = &mut c.file {
+                file.write_all(&record)?;
+            }
             // Many tiny records take more room than their data.
             c.room = c.room.saturating_sub(record.len() as u64);
             c.used.fetch_add(record.len() as u64, Ordering::Relaxed);
@@ -128,6 +139,10 @@ pub struct Store {
     flows: Mutex<Vec<Flow>>,
     /// Goes up with every change to `flows`.
     version: AtomicU64,
+    /// Off: not one more byte is recorded, nothing is held, and new connections pass straight through the proxy.
+    pub recording: watch::Sender<bool>,
+    /// Flows below this number were cleared away; what still arrives for them is not wanted.
+    cleared: AtomicU64,
 }
 
 /// Control characters from traffic must not reach the index or a terminal.
@@ -189,26 +204,87 @@ impl Store {
             used: Arc::new(AtomicU64::new(used)),
             flows: Mutex::new(flows),
             version: AtomicU64::new(1),
+            recording: watch::Sender::new(true),
+            cleared: AtomicU64::new(0),
         })
+    }
+
+    pub fn was_cleared(&self, id: u64) -> bool {
+        id < self.cleared.load(Ordering::SeqCst)
+    }
+
+    pub fn is_recording(&self) -> bool {
+        *self.recording.borrow()
+    }
+
+    /// Whether the flows are still here when the window is opened again.
+    pub fn keeps(&self) -> bool {
+        !self.dir.join(DISCARD).exists()
+    }
+
+    pub fn set_keeps(&self, keep: bool) -> io::Result<()> {
+        match keep {
+            true => match fs::remove_file(self.dir.join(DISCARD)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+            false => private_file().write(true).create(true).truncate(true).open(self.dir.join(DISCARD)).map(drop),
+        }
+    }
+
+    /// Deletes every recorded flow. Exports and the rest of the folder stay.
+    pub fn clear(&self) -> io::Result<()> {
+        let mut flows = self.flows.lock().unwrap();
+        let mut failed = Ok(());
+        for entry in fs::read_dir(&self.dir)?.flatten() {
+            let path = entry.path();
+            let numbered = path.file_stem().is_some_and(|s| s.to_str().is_some_and(|s| s.parse::<u64>().is_ok()));
+            let capture = numbered && path.extension().is_some_and(|e| e == "cap" || e == "cut");
+            if (capture || entry.file_name() == "index.tsv")
+                && let Err(e) = fs::remove_file(&path)
+            {
+                failed = Err(e);
+            }
+        }
+        flows.clear();
+        self.used.store(0, Ordering::Relaxed);
+        self.cleared.store(self.next.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.version.fetch_add(1, Ordering::Relaxed);
+        drop(flows);
+        changed();
+        failed
     }
 
     fn path(&self, id: u64, ext: &str) -> PathBuf {
         self.dir.join(format!("{id}.{ext}"))
     }
 
+    fn recs(&self, file: Option<fs::File>, room: u64, cut_mark: Option<PathBuf>) -> (Rec, Rec) {
+        let on = self.recording.subscribe();
+        let capture = Arc::new(Mutex::new(Capture { file, on, room, used: self.used.clone(), cut_mark }));
+        (Rec { capture: capture.clone(), from_client: true }, Rec { capture, from_client: false })
+    }
+
     /// Returns the id and the writers for the client's and the server's bytes.
     pub fn new_flow(&self) -> io::Result<(u64, Rec, Rec)> {
+        self.new_flow_if(true)
+    }
+
+    /// The same. A flow that is not to be kept gets the id 0: what is written to it goes nowhere, and `add`
+    /// ignores it.
+    pub fn new_flow_if(&self, keep: bool) -> io::Result<(u64, Rec, Rec)> {
+        if !keep || !self.is_recording() {
+            let (up, down) = self.recs(None, 0, None);
+            return Ok((0, up, down));
+        }
         loop {
             let id = self.next.fetch_add(1, Ordering::SeqCst);
             match private_file().write(true).create_new(true).open(self.path(id, "cap")) {
                 Ok(file) => {
-                    let used = self.used.clone();
-                    let full = used.load(Ordering::Relaxed) >= MAX_PROJECT;
+                    let full = self.used.load(Ordering::Relaxed) >= MAX_PROJECT;
                     let room = if full { 0 } else { MAX_KEPT };
-                    let capture = Capture { file, room, used, cut_mark: Some(self.path(id, "cut")) };
-                    let capture = Arc::new(Mutex::new(capture));
-                    let up = Rec { capture: capture.clone(), from_client: true };
-                    return Ok((id, up, Rec { capture, from_client: false }));
+                    let (up, down) = self.recs(Some(file), room, Some(self.path(id, "cut")));
+                    return Ok((id, up, down));
                 }
                 // Another SharkHook process is writing to the same project.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -218,6 +294,9 @@ impl Store {
     }
 
     pub fn add(&self, mut flow: Flow) {
+        if flow.id == 0 || flow.id < self.cleared.load(Ordering::SeqCst) {
+            return;
+        }
         for field in [&mut flow.host, &mut flow.method, &mut flow.path, &mut flow.note] {
             *field = clean(field);
         }

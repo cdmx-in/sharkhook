@@ -2,29 +2,30 @@
 //! the same way.
 
 use std::{
+    fmt::Write,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     sync::Arc,
 };
 
 use eframe::egui::{
-    self, Color32, FontId, Galley, Margin, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, Ui, pos2,
-    text::LayoutJob, vec2,
+    self, Color32, FontId, Galley, Margin, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextFormat, Ui, pos2,
+    text::{CCursor, LayoutJob},
+    vec2,
 };
 
 use super::{
     detail::hex,
     theme::{Colors, colors, icon, tint},
-    widgets::{field, heading, segmented, soft},
+    widgets::{Look, button, field, heading, segmented, soft},
 };
 use crate::{decode, intruder::MARK};
 
 const FONT: f32 = 13.0;
-const ROW: f32 = 19.0;
-/// A line longer than this goes on in the next row.
-const WIDEST: usize = 400;
-/// More of a message than this is not set out as text.
+/// More of a body than this is not set out.
 const MOST: usize = 2 * 1024 * 1024;
+/// More of a message than this is not drawn: every letter of the text box is laid out.
+const SHOWN: usize = 512 * 1024;
 
 /// What a line is, which decides its colours.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -281,13 +282,6 @@ pub enum Show {
     Decoded,
 }
 
-struct Row {
-    /// Line number, on the first row of a line.
-    number: usize,
-    text: String,
-    kind: Kind,
-}
-
 /// A message as text: unpacked with JSON indented, or as sent.
 pub fn set_out(message: &[u8], pretty: bool) -> String {
     let mut text = String::new();
@@ -312,27 +306,41 @@ pub fn set_out(message: &[u8], pretty: bool) -> String {
     text
 }
 
-/// The rows of a message set out, or as sent.
-fn rows(message: &[u8], pretty: bool) -> Vec<Row> {
-    let text = set_out(message, pretty);
-    let kinds = kinds(text.split('\n'));
-    let mut out = Vec::new();
-    for (i, (line, kind)) in text.split('\n').zip(kinds).enumerate() {
-        let line = line.trim_end_matches('\r');
-        let line: String = line.chars().map(|c| if c.is_control() && c != '\t' { '.' } else { c }).collect();
-        let mut rest = line.as_str();
-        let mut number = i + 1;
-        loop {
-            let end = rest.char_indices().nth(WIDEST).map_or(rest.len(), |c| c.0);
-            out.push(Row { number, text: rest[..end].to_string(), kind });
-            rest = &rest[end..];
-            number = 0;
-            if rest.is_empty() {
-                break;
-            }
+/// The text shown for a message. It is all of it unless it is very long; Copy takes all of it anyway.
+fn shown(message: &[u8], pretty: bool) -> String {
+    let mut text = set_out(message, pretty).replace("\r\n", "\n");
+    if text.len() > SHOWN {
+        let mut end = SHOWN;
+        while !text.is_char_boundary(end) {
+            end -= 1;
         }
+        text.truncate(end);
+        text.push_str("\n(more is not shown: Copy takes all of it)");
+    }
+    text.chars().map(|c| if c.is_control() && c != '\t' && c != '\n' { '.' } else { c }).collect()
+}
+
+/// The bytes as `hex` draws them, for copying.
+pub fn hex_text(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() * 5);
+    for (i, line) in data.chunks(16).enumerate() {
+        let bytes: String = line.iter().map(|b| format!("{b:02x} ")).collect();
+        let letters: String =
+            line.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }).collect();
+        let _ = writeln!(out, "{:08x}  {bytes:<48} {letters}", i * 16);
     }
     out
+}
+
+/// What was made of a message, kept until the message, the view, the search or the room changes.
+struct Made {
+    key: u64,
+    text: String,
+    galley: Option<Arc<Galley>>,
+    /// What the galley was made for: the search, the width, dark or light.
+    drawn: (String, u32, bool),
+    /// Where in the galley each line that matches the search begins.
+    matching: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -341,7 +349,9 @@ pub struct Viewer {
     search: String,
     /// The match Enter goes to.
     next: usize,
-    made: Option<(u64, Vec<Row>)>,
+    made: Option<Made>,
+    /// A galley of egui's own. A new one means egui threw its letters away, and ours with them.
+    letters: Option<Arc<Galley>>,
 }
 
 impl Viewer {
@@ -365,6 +375,20 @@ impl Viewer {
                 self.show = Show::Pretty;
             }
             segmented(ui, &mut self.show, color, &views);
+            if self.show != Show::Decoded && !message.is_empty() {
+                let tip = match self.show {
+                    Show::Hex => "Copy all of the bytes as hex",
+                    Show::Raw => "Copy all of it, as sent",
+                    _ => "Copy all of it, as shown here",
+                };
+                if button(ui, Look::Quiet, icon::COPY, "").on_hover_text(tip).clicked() {
+                    ui.ctx().copy_text(match self.show {
+                        Show::Hex => hex_text(message),
+                        Show::Raw => String::from_utf8_lossy(message).into_owned(),
+                        _ => set_out(message, true),
+                    });
+                }
+            }
             let room = ui.available_width() - 8.0;
             if room > 90.0 && matches!(self.show, Show::Pretty | Show::Raw) {
                 let edit =
@@ -403,46 +427,75 @@ impl Viewer {
             message.hash(&mut hasher);
             (self.show == Show::Pretty).hash(&mut hasher);
             let key = hasher.finish();
-            if self.made.as_ref().is_none_or(|m| m.0 != key) {
-                self.made = Some((key, rows(message, self.show == Show::Pretty)));
+            if self.made.as_ref().is_none_or(|m| m.key != key) {
+                let text = shown(message, self.show == Show::Pretty);
+                self.made = Some(Made { key, text, galley: None, drawn: Default::default(), matching: Vec::new() });
             }
-            let Some((_, rows)) = &self.made else { return };
-            self.lines(ui, rows, jump);
+            self.text(ui, jump);
         });
     }
 
-    fn lines(&self, ui: &mut Ui, rows: &[Row], jump: Option<usize>) {
+    /// The text, as a box that cannot be typed in: what is in it can be selected and copied like anywhere else.
+    fn text(&mut self, ui: &mut Ui, jump: Option<usize>) {
         let c = colors(ui);
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let digits = rows.iter().map(|r| r.number).max().unwrap_or(1).to_string().len();
-        let gutter = 14.0 + 8.0 * digits as f32;
-        let matching: Vec<usize> = if self.search.is_empty() {
-            Vec::new()
-        } else {
-            rows.iter().enumerate().filter(|(_, r)| !found(&r.text, &self.search).is_empty()).map(|(i, _)| i).collect()
-        };
-        let mut area = ScrollArea::both().id_salt("text").auto_shrink(false);
-        if let Some(n) = jump.filter(|_| !matching.is_empty()) {
-            area = area.vertical_scroll_offset((matching[n % matching.len()] as f32 - 3.0).max(0.0) * ROW);
+        let Some(made) = &mut self.made else { return };
+        let letters = ui.painter().layout_no_wrap(".".into(), FontId::monospace(FONT), c.text);
+        if !self.letters.as_ref().is_some_and(|l| Arc::ptr_eq(l, &letters)) {
+            made.galley = None;
+            self.letters = Some(letters);
         }
-        area.show_rows(ui, ROW, rows.len(), |ui, range| {
-            for row in &rows[range] {
-                let mut job = LayoutJob::default();
-                job.wrap.max_width = f32::INFINITY;
-                append(&mut job, &row.text, row.kind, c, &[], &found(&row.text, &self.search));
-                let galley = ui.painter().layout_job(job);
-                let (rect, _) = ui.allocate_exact_size(vec2(gutter + galley.size().x + 8.0, ROW), Sense::hover());
-                if row.number > 0 {
-                    let at = pos2(rect.left() + gutter - 10.0, rect.center().y);
-                    let font = FontId::monospace(11.0);
-                    ui.painter().text(at, egui::Align2::RIGHT_CENTER, row.number, font, tint(c.soft, 0.7));
+        let lines = made.text.split('\n').count();
+        let gutter = 14.0 + 8.0 * lines.to_string().len() as f32;
+        let search = &self.search;
+        let mut area = ScrollArea::vertical().id_salt("text").auto_shrink(false);
+        if let (Some(n), Some(galley)) = (jump, &made.galley)
+            && !made.matching.is_empty()
+        {
+            let row = galley.pos_from_cursor(CCursor::new(made.matching[n % made.matching.len()]));
+            area = area.vertical_scroll_offset((row.top() - 3.0 * row.height()).max(0.0));
+        }
+        area.show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let (numbers, _) = ui.allocate_exact_size(vec2(gutter, 0.0), Sense::hover());
+                let mut layouter = |ui: &Ui, _: &dyn egui::TextBuffer, wrap: f32| {
+                    let drawn = (search.clone(), wrap.round() as u32, ui.visuals().dark_mode);
+                    if let Some(galley) = made.galley.as_ref().filter(|_| made.drawn == drawn) {
+                        return galley.clone();
+                    }
+                    let (job, matching) = coloured(&made.text, search, wrap, c);
+                    let galley = ui.painter().layout_job(job);
+                    (made.galley, made.drawn, made.matching) = (Some(galley.clone()), drawn, matching);
+                    galley
+                };
+                let mut text = made.text.as_str();
+                let edit = TextEdit::multiline(&mut text)
+                    .frame(egui::Frame::NONE)
+                    .margin(Margin::ZERO)
+                    .desired_width(ui.available_width())
+                    .desired_rows(1)
+                    .layouter(&mut layouter);
+                let out = edit.show(ui);
+                // Numbers on the first row of each line, only for the rows on the screen.
+                let (mut number, mut first) = (1, true);
+                let seen = ui.clip_rect();
+                for row in &out.galley.rows {
+                    let at = out.galley_pos.y + row.rect().center().y;
+                    if at > seen.bottom() {
+                        break;
+                    }
+                    if first && at > seen.top() - 10.0 {
+                        let at = pos2(numbers.right() - 10.0, at);
+                        let font = FontId::monospace(11.0);
+                        ui.painter().text(at, egui::Align2::RIGHT_CENTER, number, font, tint(c.soft, 0.7));
+                    }
+                    first = row.ends_with_newline;
+                    number += usize::from(first);
                 }
-                let at = pos2(rect.left() + gutter, rect.center().y - galley.size().y / 2.0);
-                ui.painter().galley(at, galley, c.text);
-            }
+            });
         });
         if !self.search.is_empty() {
-            let text = match matching.len() {
+            let text = match made.matching.len() {
                 0 => "No match".into(),
                 1 => "1 line matches".into(),
                 n => format!("{n} lines match"),
@@ -454,6 +507,26 @@ impl Viewer {
             ui.painter().galley(back.min + vec2(6.0, 3.0), galley, c.warn);
         }
     }
+}
+
+/// The text with its colours, and the places, counted in characters, where lines that match the search begin.
+fn coloured(text: &str, search: &str, wrap: f32, c: &Colors) -> (LayoutJob, Vec<usize>) {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap;
+    let (mut matching, mut at) = (Vec::new(), 0);
+    for (i, (line, kind)) in text.split('\n').zip(kinds(text.split('\n'))).enumerate() {
+        if i > 0 {
+            job.append("\n", 0.0, TextFormat::simple(FontId::monospace(FONT), c.text));
+            at += 1;
+        }
+        let lit = found(line, search);
+        if !lit.is_empty() {
+            matching.push(at);
+        }
+        append(&mut job, line, kind, c, &[], &lit);
+        at += line.chars().count();
+    }
+    (job, matching)
 }
 
 /// A status, a time and a size in one line, the status in its colour.
@@ -488,10 +561,12 @@ mod tests {
     #[test]
     fn a_body_is_unpacked_and_set_out() {
         let message = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n";
-        let pretty: Vec<String> = rows(message, true).into_iter().map(|r| r.text).collect();
-        assert_eq!(pretty.join("|"), "HTTP/1.1 200 OK|Transfer-Encoding: chunked||{|  \"a\": 1|}");
-        assert!(rows(message, false).iter().any(|r| r.text == "7"));
-        let long = rows(&[b'a'; 1000], false);
-        assert_eq!(long.iter().map(|r| r.number).collect::<Vec<_>>(), [1, 0, 0]);
+        assert_eq!(shown(message, true), "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n{\n  \"a\": 1\n}");
+        assert!(shown(message, false).contains("\n7\n"));
+        assert_eq!(shown(b"a\0b\rc\td", false), "a.b.c\td");
+        assert!(shown(&vec![b'a'; SHOWN + 1], false).ends_with("Copy takes all of it)"));
+        assert_eq!(hex_text(b"Hi\0"), format!("00000000  {:<48} Hi.\n", "48 69 00 "));
+        let (job, matching) = coloured("é: 1\nb: needle\nneedle", "NEEDLE", 100.0, super::super::theme::of(true));
+        assert_eq!((job.text.as_str(), matching), ("é: 1\nb: needle\nneedle", vec![5, 15]));
     }
 }

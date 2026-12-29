@@ -7,19 +7,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{self, Align, Context, Layout, RichText, Sense, Stroke, Ui, vec2};
+use eframe::egui::{self, Align, Context, Layout, RichText, Sense, Stroke, TextEdit, Ui, vec2};
 
 use super::{
     App,
     listeners::kind_icon,
+    table::{day_and_clock, thousands},
     theme::{colors, icon, mono, strong, tint},
-    widgets::{Look, Tone, button, callout, choice, dialog, enabled, field, soft, spinner},
+    widgets::{Look, Tone, button, callout, choice, dialog, enabled, field, soft, spinner, switch},
 };
 use crate::{
     android,
     browser::{self, Offer},
+    cookies::{self, Cookie},
     dns::plain,
     proxy::{Mode, forward_spec, listen_addr},
+    scope::Scope,
     store::{changed, warn},
     transparent,
 };
@@ -30,6 +33,10 @@ pub enum Dialog {
     Android,
     Browser(Offer),
     Help,
+    /// With the list as it is being typed.
+    Scope(String),
+    Logs,
+    Cookies,
 }
 
 /// What is typed to add a listener.
@@ -509,6 +516,128 @@ fn browser(ui: &mut Ui, app: &App, offer: &Offer) -> bool {
     done
 }
 
+/// Which addresses are looked at. Returns true when it is done.
+fn scope(ui: &mut Ui, app: &App, typed: &mut String) -> bool {
+    soft(
+        ui,
+        "One address a line: api.example.com, *.example.com or https://example.com/shop/. Start a line with ! to \
+         leave it out. With nothing to include, everything is in.",
+    );
+    ui.add_space(4.0);
+    let edit = TextEdit::multiline(typed).desired_rows(6).desired_width(f32::INFINITY);
+    let example = RichText::new("For example:\n  api.example.com\n  !api.example.com/health").weak();
+    let edit = edit.font(egui::TextStyle::Monospace).hint_text(example);
+    if ui.add(edit).changed() {
+        app.change_scope(|s| s.set(typed));
+    }
+    let mistakes = Scope::mistakes(typed);
+    if !mistakes.is_empty() {
+        let lines: Vec<String> = mistakes.iter().take(8).map(usize::to_string).collect();
+        let text = format!("Not understood, and so not used: line {}.", lines.join(", "));
+        let c = colors(ui).warn;
+        callout(ui, c, icon::WARNING, &text);
+    }
+    let accent = colors(ui).accent;
+    let (mut hide, mut record_only) = {
+        let s = app.proxy.scope.lock().unwrap();
+        (s.hide, s.record_only)
+    };
+    if switch(ui, &mut hide, accent, "List only what is in scope").changed() {
+        app.change_scope(|s| s.hide = hide);
+    }
+    if switch(ui, &mut record_only, accent, "Record only what is in scope").changed() {
+        app.change_scope(|s| s.record_only = record_only);
+    }
+    soft(ui, "Other traffic still passes. Only what is in scope is held, and only its cookies are kept.");
+    let mut done = false;
+    footer(ui, |ui| done = button(ui, Look::Primary, icon::CHECK, "Done").clicked());
+    done
+}
+
+/// Clearing what was recorded, and whether it outlives the window.
+fn logs(ui: &mut Ui, app: &App) -> bool {
+    let store = &app.proxy.store;
+    let n = store.flows().len();
+    let s = if n == 1 { "" } else { "s" };
+    soft(ui, format!("{} flow{s} recorded, in {}", thousands(n), store.dir.display()));
+    ui.add_space(4.0);
+    let mut keep = store.keeps();
+    let accent = colors(ui).accent;
+    if switch(ui, &mut keep, accent, "Keep them after SharkHook closes").changed()
+        && let Err(e) = store.set_keeps(keep)
+    {
+        app.notices.say("logs", Tone::Bad, format!("That could not be saved: {e}"));
+    }
+    soft(
+        ui,
+        if keep {
+            "They are there again the next time the window opens."
+        } else {
+            "For live analysis: every recorded flow is deleted when the window closes. Exports you saved stay."
+        },
+    );
+    let (mut done, mut clear) = (false, false);
+    footer(ui, |ui| {
+        done = button(ui, Look::Primary, icon::CHECK, "Done").clicked();
+        clear = enabled(ui, n > 0, Look::Danger, icon::DROP, "Delete all now").clicked();
+    });
+    if clear {
+        match store.clear() {
+            Ok(()) => app.notices.say("logs", Tone::Good, "The recorded traffic was deleted."),
+            Err(e) => app.notices.say("logs", Tone::Bad, format!("Not everything could be deleted: {e}")),
+        }
+    }
+    done || clear
+}
+
+/// The cookies that are put into requests sent from here.
+fn cookies(ui: &mut Ui, app: &App) -> bool {
+    soft(
+        ui,
+        "What the app holds, as seen through the proxy. Repeater and Intruder add each to the requests it belongs to, \
+         so they are logged in as the app is. Kept in memory only.",
+    );
+    ui.add_space(4.0);
+    let mut jar = app.proxy.jar.lock().unwrap();
+    let c = colors(ui);
+    let mut add = !jar.off;
+    switch(ui, &mut add, c.accent, "Add them to requests sent from here");
+    jar.off = !add;
+    let held: Vec<Cookie> = jar.list(cookies::now()).cloned().collect();
+    if held.is_empty() {
+        ui.add_space(4.0);
+        soft(ui, "None yet. Log in through the test browser and they appear here.");
+    }
+    for cookie in &held {
+        ui.horizontal(|ui| {
+            if button(ui, Look::Quiet, icon::CLOSE, "").on_hover_text("Forget this cookie").clicked() {
+                jar.remove(cookie);
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let short = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+                let pair = format!("{}={}", short(&cookie.name, 60), short(&cookie.value, 200));
+                ui.add(egui::Label::new(RichText::new(pair).monospace()).truncate());
+                let until = match cookie.expires {
+                    Some(t) => day_and_clock(u64::try_from(t).unwrap_or(0).saturating_mul(1000)),
+                    None => "the browser closes".into(),
+                };
+                let place = format!("{}{}  until {until}", cookie.domain, cookie.path);
+                ui.add(egui::Label::new(RichText::new(place).size(12.5).color(c.soft)).truncate());
+            });
+        });
+    }
+    let (mut done, mut forget) = (false, false);
+    footer(ui, |ui| {
+        done = button(ui, Look::Primary, icon::CHECK, "Done").clicked();
+        forget = enabled(ui, !held.is_empty(), Look::Danger, icon::DROP, "Forget all").clicked();
+    });
+    if forget {
+        jar.clear();
+    }
+    done
+}
+
 /// Draws the open dialog. Returns true when it should go.
 pub fn show(ctx: &Context, app: &App, open: &mut Dialog, devices: &Devices, close_anyway: &mut bool) -> bool {
     let (done, close) = match open {
@@ -524,6 +653,9 @@ pub fn show(ctx: &Context, app: &App, open: &mut Dialog, devices: &Devices, clos
             dialog(ctx, "browser", icon::BROWSER, "Get a test browser", 460.0, |ui| browser(ui, app, offer))
         }
         Dialog::Help => dialog(ctx, "help", icon::KEYBOARD, "Keys and help", 500.0, |ui| (help(ui), false).1),
+        Dialog::Scope(typed) => dialog(ctx, "scope", icon::SCOPE, "Scope", 520.0, |ui| scope(ui, app, typed)),
+        Dialog::Logs => dialog(ctx, "logs", icon::DROP, "Recorded traffic", 460.0, |ui| logs(ui, app)),
+        Dialog::Cookies => dialog(ctx, "cookies", icon::COOKIE, "Session cookies", 560.0, |ui| cookies(ui, app)),
     };
     if done || close {
         ctx.memory_mut(|m| m.stop_text_input());
