@@ -145,7 +145,7 @@ async fn request(method: &str, url: &str) -> io::Result<(BufReader<ReadHalf<TlsS
         url.strip_prefix("https://").and_then(|u| u.split_once('/')).ok_or_else(|| bad("bad address"))?;
     let answer = async {
         let name = ServerName::try_from(host.to_string()).map_err(|_| bad("not a valid server name"))?;
-        let tcp = TcpStream::connect((host, 443)).await?;
+        let tcp = crate::proxy::connect_any(tokio::net::lookup_host((host, 443)).await?.collect()).await?;
         let tls = TlsConnector::from(Arc::new(verified_tls())).connect(name, tcp).await?;
         let (r, mut w) = tokio::io::split(tls);
         let head = format!("{method} /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");

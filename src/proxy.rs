@@ -645,7 +645,7 @@ impl Proxy {
     }
 
     async fn dial(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<Connected> {
-        let tcp = TcpStream::connect(&self.resolve(t).await?[..]).await?;
+        let tcp = connect_any(self.resolve(t).await?).await?;
         let (local, peer) = (tcp.local_addr()?, tcp.peer_addr()?);
         self.not_ourselves(local, peer, false)?;
         {
@@ -1345,9 +1345,62 @@ impl Proxy {
     }
 }
 
+/// Connects to the first of `addrs` that answers. Each next one is tried when the one before has failed,
+/// or after a quarter of a second, IPv6 and IPv4 in turn, so that addresses that lead nowhere (IPv6 on a network
+/// that drops it) cost that long and not the whole wait. As browsers do (RFC 8305).
+pub(crate) async fn connect_any(addrs: Vec<SocketAddr>) -> io::Result<TcpStream> {
+    let first = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (mut order, other): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6() == first);
+    for (i, at) in other.into_iter().enumerate() {
+        order.insert((2 * i + 1).min(order.len()), at);
+    }
+    let mut order = order.into_iter();
+    let mut tries = tokio::task::JoinSet::new();
+    let mut last = bad("no address found for that name");
+    loop {
+        // The next one starts when the last has failed, or a quarter of a second after it started.
+        match order.next() {
+            Some(at) => _ = tries.spawn(TcpStream::connect(at)),
+            None if tries.is_empty() => return Err(last),
+            None => {}
+        }
+        tokio::select! {
+            Some(done) = tries.join_next() => match done {
+                Ok(Ok(tcp)) => return Ok(tcp),
+                Ok(Err(e)) => last = e,
+                Err(_) => {}
+            },
+            () = tokio::time::sleep(Duration::from_millis(250)), if order.len() > 0 => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 192.0.2.1 and 2001:db8::1 are addresses for documentation: nothing answers there.
+    #[tokio::test]
+    async fn an_address_that_leads_nowhere_does_not_stop_the_next() {
+        let here = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addrs =
+            vec!["[2001:db8::1]:9".parse().unwrap(), "192.0.2.1:9".parse().unwrap(), here.local_addr().unwrap()];
+        let tcp = timeout(Duration::from_secs(3), connect_any(addrs)).await.expect("in time").unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), here.local_addr().unwrap());
+        assert!(connect_any(vec![]).await.is_err());
+    }
+
+    /// A server on IPv4 only, asked for by a name that also has an IPv6 address: the refusal comes at
+    /// once, so the next address must not be kept waiting.
+    #[tokio::test]
+    async fn a_refused_address_does_not_delay_the_next() {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let here = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addrs = vec![closed, here.local_addr().unwrap()];
+        let start = std::time::Instant::now();
+        connect_any(addrs).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(150), "waited {:?}", start.elapsed());
+    }
 
     #[test]
     fn only_http1_is_read_as_http() {
