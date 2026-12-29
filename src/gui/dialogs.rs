@@ -29,7 +29,7 @@ use crate::{
 
 pub enum Dialog {
     Listener(Form),
-    Certificate,
+    Certificate(Renewal),
     Android,
     Browser(Offer),
     Help,
@@ -37,6 +37,15 @@ pub enum Dialog {
     Scope(String),
     Logs,
     Cookies,
+}
+
+/// How far making a new certificate has got. It takes two presses.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Renewal {
+    #[default]
+    No,
+    Asked,
+    Done,
 }
 
 /// What is typed to add a listener.
@@ -249,7 +258,7 @@ impl Form {
     }
 }
 
-fn certificate(ui: &mut Ui, app: &App) {
+fn certificate(ui: &mut Ui, app: &App, renewal: &mut Renewal) {
     ui.label("SharkHook signs its own certificates so that it can read HTTPS and TLS. The test browser already accepts them. Any other app has to trust this one file:");
     let path = app.proxy.ca.path.display().to_string();
     let copy = |ui: &mut Ui, text: &str, what: &str| {
@@ -266,6 +275,23 @@ fn certificate(ui: &mut Ui, app: &App) {
         soft(ui, "Or fetch it from the proxy, for example on another device:");
         copy(ui, &format!("http://{addr}/ca.pem"), "address");
     }
+    ui.add_space(4.0);
+    ui.label(strong(app.proxy.ca.title()));
+    ui.horizontal_wrapped(|ui| {
+        if button(ui, Look::Plain, icon::DOWNLOAD, "Save to Downloads").clicked() {
+            let home = std::env::home_dir().ok_or_else(|| std::io::Error::other("your home folder was not found"));
+            match home.and_then(|home| app.proxy.ca.save(&home.join("Downloads"))) {
+                Ok(file) => {
+                    let text = format!("Saved {}. Copy it to the device and install it there.", file.display());
+                    app.notices.saved("certificate", text, file);
+                }
+                Err(e) => app.notices.say("certificate", Tone::Bad, format!("It could not be saved: {e}")),
+            }
+        }
+        if *renewal != Renewal::Asked && button(ui, Look::Plain, icon::RESEND, "New certificate").clicked() {
+            *renewal = Renewal::Asked;
+        }
+    });
     #[cfg(windows)]
     if button(ui, Look::Plain, icon::CERTIFICATE, "Trust it for my Windows account").clicked() {
         // By full path: a bare name is looked up next to this program first, often in Downloads.
@@ -274,6 +300,37 @@ fn certificate(ui: &mut Ui, app: &App) {
         match Command::new(certutil).args(["-user", "-addstore", "Root"]).arg(&app.proxy.ca.path).spawn() {
             Ok(_) => app.notices.say("trust", Tone::Info, "Windows will ask you to confirm."),
             Err(e) => app.notices.say("trust", Tone::Bad, format!("Windows could not add the certificate: {e}")),
+        }
+    }
+    match *renewal {
+        Renewal::No => {}
+        Renewal::Asked => {
+            let c = colors(ui).warn;
+            let text = "A new certificate takes the place of this one. Every phone, computer and app that trusts \
+                        this one will have to be given the new one.";
+            callout(ui, c, icon::WARNING, text);
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, Look::Danger, icon::RESEND, "Replace it").clicked() {
+                    match app.proxy.ca.renew() {
+                        Ok(()) => *renewal = Renewal::Done,
+                        Err(e) => {
+                            let text = format!("No new certificate was made, and the old one stays: {e}");
+                            app.notices.say("certificate", Tone::Bad, text);
+                            *renewal = Renewal::No;
+                        }
+                    }
+                }
+                if button(ui, Look::Quiet, "", "Keep this one").clicked() {
+                    *renewal = Renewal::No;
+                }
+            });
+        }
+        Renewal::Done => {
+            let c = colors(ui).good;
+            let text = "This certificate is new. Install it where the old one was, and remove the old one there. \
+                        Close every window of the test browser before you open it again. On Android, press Stop and \
+                        then Capture to send it. Restart any other SharkHook that is running.";
+            callout(ui, c, icon::GOOD, text);
         }
     }
     ui.add_space(4.0);
@@ -645,9 +702,10 @@ fn cookies(ui: &mut Ui, app: &App) -> bool {
 pub fn show(ctx: &Context, app: &App, open: &mut Dialog, devices: &Devices, close_anyway: &mut bool) -> bool {
     let (done, close) = match open {
         Dialog::Listener(form) => dialog(ctx, "listener", icon::PLUS, "Add a listener", 480.0, |ui| form.show(ui, app)),
-        Dialog::Certificate => {
-            dialog(ctx, "certificate", icon::CERTIFICATE, "Certificate", 520.0, |ui| (certificate(ui, app), false).1)
-        }
+        Dialog::Certificate(renewal) => dialog(ctx, "certificate", icon::CERTIFICATE, "Certificate", 520.0, |ui| {
+            certificate(ui, app, renewal);
+            false
+        }),
         Dialog::Android => dialog(ctx, "android", icon::ANDROID, "Android device", 580.0, |ui| {
             android_device(ui, app, devices, close_anyway);
             false

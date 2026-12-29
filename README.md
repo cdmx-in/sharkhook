@@ -83,6 +83,12 @@ For another app, set its HTTP and HTTPS proxy to `127.0.0.1:8080` and make it tr
 `sharkhook ca` (also at `http://127.0.0.1:8080/ca.pem`). With the `curl.exe` that comes with Windows, also pass
 `--ssl-no-revoke`: it looks for a revocation list, which SharkHook's certificates do not have.
 
+The certificate button in the window saves a copy to your Downloads folder, as `sharkhook-ca-ID.crt`, to install on a
+phone or another computer. **New certificate** there makes a new authority, as often as you like, and `ID` tells them
+apart. Whatever trusted the old one must then be given the new one (remove the old one there): close every window of the
+test browser before you open it again, stop and start an Android capture to send it, and restart any other SharkHook
+that is running.
+
 <a name="test-browser"></a>
 <details>
 <summary><img src="docs/art/browser.svg" width="20" height="20" alt="" align="top">&nbsp; <b>The test browser</b>: what happens when you have none, and the warning bar it shows</summary>

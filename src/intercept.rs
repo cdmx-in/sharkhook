@@ -848,7 +848,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let rig = Rig::new("tls", Mode::Tls, port, OUT);
         let mut roots = RootCertStore::empty();
-        roots.add(CertificateDer::from_pem_slice(rig.proxy.ca.pem.as_bytes()).unwrap()).unwrap();
+        roots.add(CertificateDer::from_pem_slice(rig.proxy.ca.pem().as_bytes()).unwrap()).unwrap();
         let client =
             TlsConnector::from(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()));
         let name = ServerName::try_from("127.0.0.1").unwrap();
@@ -956,7 +956,7 @@ mod tests {
             let _ = peer.read_u8().await;
         });
         let mut roots = RootCertStore::empty();
-        roots.add(CertificateDer::from_pem_slice(rig.proxy.ca.pem.as_bytes()).unwrap()).unwrap();
+        roots.add(CertificateDer::from_pem_slice(rig.proxy.ca.pem().as_bytes()).unwrap()).unwrap();
         let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
         let tcp = TcpStream::connect(rig.addr).await.unwrap();
         let name = ServerName::try_from("localhost").unwrap();

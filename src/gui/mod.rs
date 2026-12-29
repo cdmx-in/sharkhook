@@ -39,7 +39,7 @@ use crate::{
     store::{ON_CHANGE, changed, joined, private_file, warn},
 };
 use detail::{Detail, Share, Start};
-use dialogs::{Devices, Dialog, Form, Said};
+use dialogs::{Devices, Dialog, Form, Renewal, Said};
 use held::Held;
 use message::Show;
 use table::{Picked, Table, thousands};
@@ -552,7 +552,7 @@ impl Gui {
             self.app.export();
         }
         if add(ui, icon::CERTIFICATE, "Certificate", "The certificate other apps have to trust") {
-            self.dialog = Some(Dialog::Certificate);
+            self.dialog = Some(Dialog::Certificate(Renewal::No));
         }
         if add(ui, icon::ANDROID, "Android", "Capture a phone or tablet over USB") {
             self.dialog = Some(Dialog::Android);
@@ -736,7 +736,7 @@ impl Gui {
         } else {
             match detail::welcome(ui, &self.app) {
                 Some(Start::Browser) => self.app.open_browser(),
-                Some(Start::Certificate) => self.dialog = Some(Dialog::Certificate),
+                Some(Start::Certificate) => self.dialog = Some(Dialog::Certificate(Renewal::No)),
                 Some(Start::Listener) => self.dialog = Some(Dialog::Listener(Form::default())),
                 None => {}
             }
@@ -1337,7 +1337,9 @@ mod tests {
         rig.gui.app.proxy.hear(&target, request.as_bytes(), cookies);
         let typed = "api.example.com\n!api.example.com/health\nnot a line".to_string();
         let rest = [
-            Dialog::Certificate,
+            Dialog::Certificate(Renewal::No),
+            Dialog::Certificate(Renewal::Asked),
+            Dialog::Certificate(Renewal::Done),
             Dialog::Android,
             Dialog::Help,
             Dialog::Browser(Offer::example()),

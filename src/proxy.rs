@@ -842,7 +842,7 @@ impl Proxy {
 
     async fn own_page(&self, w: &mut Writer, head: &Head) -> io::Result<()> {
         match head.target().as_str() {
-            "/ca.pem" => reply(w, "200 OK", "application/x-x509-ca-cert", &self.ca.pem).await,
+            "/ca.pem" => reply(w, "200 OK", "application/x-x509-ca-cert", &self.ca.pem()).await,
             t if t.starts_with('/') => {
                 let text = "SharkHook is running. Use this address as your HTTP, HTTPS or SOCKS5 proxy.\n\
                             CA certificate: /ca.pem\n";
