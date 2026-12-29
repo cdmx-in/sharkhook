@@ -64,6 +64,26 @@ pub fn redirect_help(addr: SocketAddr) -> String {
     out
 }
 
+/// The name a TLS client asks for, if its first message tells, and what was read of it to learn that.
+async fn server_name(client: &mut BufReader<TcpStream>) -> io::Result<(Option<String>, Vec<u8>)> {
+    let (mut acceptor, mut read) = (Acceptor::default(), Vec::new());
+    loop {
+        let data = client.fill_buf().await?;
+        let mut rest = data;
+        if rest.is_empty() || !matches!(acceptor.read_tls(&mut rest), Ok(1..)) {
+            return Ok((None, read));
+        }
+        let taken = data.len() - rest.len();
+        read.extend_from_slice(&data[..taken]);
+        client.consume(taken);
+        match acceptor.accept() {
+            Ok(Some(hello)) => return Ok((hello.client_hello().server_name().map(str::to_string), read)),
+            Ok(None) => {}
+            Err(_) => return Ok((None, read)),
+        }
+    }
+}
+
 pub async fn serve(proxy: &Proxy, tcp: TcpStream, from: SocketAddr, fixed: &Target) -> io::Result<()> {
     tcp.set_nodelay(true)?;
     let us = tcp.local_addr()?;
@@ -94,6 +114,16 @@ pub async fn serve(proxy: &Proxy, tcp: TcpStream, from: SocketAddr, fixed: &Targ
     const NO_NAME: &str = "the app names no server, so give the listener one to use (PORT=HOST:PORT)";
     match client.fill_buf().await? {
         [] => Ok(()),
+        // Off: the name is only read, to know where to pass it all on to. No part of the handshake is ours.
+        [0x16, ..] if !proxy.store.is_recording() => {
+            let (named, read) = server_name(&mut client).await?;
+            let remote = named.is_some() && REMOTE.get();
+            t.host = named.unwrap_or(t.host);
+            if t.host.is_empty() {
+                return refuse("tls", &t, NO_NAME);
+            }
+            REMOTE.scope(remote, proxy.pass(client, &t, &read)).await
+        }
         [0x16, ..] => {
             let start = LazyConfigAcceptor::new(Acceptor::default(), client).await?;
             let named = start.client_hello().server_name().map(str::to_string);

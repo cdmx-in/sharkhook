@@ -512,6 +512,13 @@ mod tests {
         net::{TcpListener, TcpStream, UdpSocket},
         time::timeout,
     };
+    use tokio_rustls::{
+        TlsAcceptor, TlsConnector,
+        rustls::{
+            ClientConfig, ClientConnection, RootCertStore,
+            pki_types::{CertificateDer, ServerName, pem::PemObject},
+        },
+    };
 
     /// Feeds `data` in reads of `step` bytes and returns what was held and what was passed on.
     fn cut(framing: Framing, data: &[u8], step: usize, hold: impl Fn(usize) -> bool) -> (Vec<Vec<u8>>, Vec<u8>) {
@@ -873,5 +880,92 @@ mod tests {
         server.write_all(b"HTTP/1.1 204 No\r\n\r\n").await.unwrap();
         expect(&mut client, b"HTTP/1.1 204 No\r\n\r\n").await;
         assert_eq!(rig.note(), EDITED);
+    }
+
+    #[tokio::test]
+    async fn switched_off_nothing_is_left_held() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rig = Rig::new("off-held", |_| Mode::Http, port, Rules::default());
+        rig.proxy.intercept.lock().unwrap().on = true;
+        let mut client = TcpStream::connect(rig.addr).await.unwrap();
+        let head = format!("POST http://127.0.0.1:{port}/ HTTP/1.1\r\nContent-Length: 2\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        // Switched off while the body is still on its way.
+        sleep(Duration::from_millis(100)).await;
+        rig.proxy.store.recording.send_replace(false);
+        client.write_all(b"hi").await.unwrap();
+        let server = timeout(Duration::from_secs(5), listener.accept()).await.expect("it is held");
+        expect(&mut server.unwrap().0, b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi").await;
+    }
+
+    #[tokio::test]
+    async fn switched_off_no_tls_is_taken_part_in() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        // Sends back what it gets, as it gets it.
+        tokio::spawn(async move {
+            loop {
+                let (mut peer, _) = server.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut r, mut w) = peer.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        let start = b"\x16\x03\x01 not really TLS";
+
+        let forwarder = Rig::new("off-tls", Mode::Tls, port, Rules::default());
+        forwarder.proxy.store.recording.send_replace(false);
+        let mut client = TcpStream::connect(forwarder.addr).await.unwrap();
+        client.write_all(start).await.unwrap();
+        expect(&mut client, start).await;
+
+        // A tunnel that was open already.
+        let proxy = Rig::new("off-tunnel", |_| Mode::Http, port, Rules::default());
+        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+        client.write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        expect(&mut client, b"HTTP/1.1 200 Connection established\r\n\r\n").await;
+        proxy.proxy.store.recording.send_replace(false);
+        client.write_all(start).await.unwrap();
+        expect(&mut client, start).await;
+
+        let transparent = Rig::new("off-transparent", Mode::Transparent, port, Rules::default());
+        transparent.proxy.store.recording.send_replace(false);
+        let roots = RootCertStore::empty();
+        let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut hello = Vec::new();
+        ClientConnection::new(Arc::new(config), name).unwrap().write_tls(&mut hello).unwrap();
+        let mut client = TcpStream::connect(transparent.addr).await.unwrap();
+        client.write_all(&hello).await.unwrap();
+        expect(&mut client, &hello).await;
+    }
+
+    #[tokio::test]
+    async fn switching_off_ends_what_was_decrypted() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let rig = Rig::new("off-open", Mode::Tls, port, Rules::default());
+        let tls = TlsAcceptor::from(rig.proxy.ca.server_config("localhost").unwrap());
+        tokio::spawn(async move {
+            let mut peer = tls.accept(server.accept().await.unwrap().0).await.unwrap();
+            let ping = peer.read_u8().await.unwrap();
+            peer.write_all(&[ping]).await.unwrap();
+            peer.flush().await.unwrap();
+            let _ = peer.read_u8().await;
+        });
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(rig.proxy.ca.pem.as_bytes()).unwrap()).unwrap();
+        let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let tcp = TcpStream::connect(rig.addr).await.unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut client = TlsConnector::from(Arc::new(config)).connect(name, tcp).await.unwrap();
+        client.write_all(b"p").await.unwrap();
+        client.flush().await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'p');
+        rig.proxy.store.recording.send_replace(false);
+        let end = timeout(Duration::from_secs(10), client.read_u8()).await;
+        assert!(end.expect("the decrypted connection is still open").is_err());
     }
 }

@@ -273,6 +273,8 @@ impl Store {
     /// The same. A flow that is not to be kept gets the id 0: what is written to it goes nowhere, and `add`
     /// ignores it.
     pub fn new_flow_if(&self, keep: bool) -> io::Result<(u64, Rec, Rec)> {
+        // Held while the file is made, so that clear() cannot miss it.
+        let _flows = self.flows.lock().unwrap();
         if !keep || !self.is_recording() {
             let (up, down) = self.recs(None, 0, None);
             return Ok((0, up, down));
@@ -294,7 +296,7 @@ impl Store {
     }
 
     pub fn add(&self, mut flow: Flow) {
-        if flow.id == 0 || flow.id < self.cleared.load(Ordering::SeqCst) {
+        if flow.id == 0 {
             return;
         }
         for field in [&mut flow.host, &mut flow.method, &mut flow.path, &mut flow.note] {
@@ -302,6 +304,10 @@ impl Store {
         }
         flow.ms = now_ms();
         let mut flows = self.flows.lock().unwrap();
+        // Under the lock: it may have been cleared away a moment ago.
+        if self.was_cleared(flow.id) {
+            return;
+        }
         self.save(&flow);
         let line = flow.summary();
         flows.push(flow);
@@ -398,7 +404,32 @@ fn parse_line(line: &str) -> Option<Flow> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
+
+    #[test]
+    fn clearing_while_flows_are_opened_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-clearing-{}", std::process::id()));
+        let store = Store::open(&dir).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    store.new_flow().unwrap();
+                }
+            });
+            for _ in 0..300 {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                store.clear().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let files = fs::read_dir(&dir).unwrap().flatten();
+        let ids = files.filter_map(|e| e.path().file_stem()?.to_str()?.parse::<u64>().ok());
+        assert_eq!(ids.filter(|&id| store.was_cleared(id)).count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn records_are_limited_and_a_damaged_index_keeps_the_rest() {

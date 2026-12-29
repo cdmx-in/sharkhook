@@ -108,7 +108,8 @@ pub fn day_and_clock(ms: u64) -> String {
 
 fn local(ms: u64) -> Option<OffsetDateTime> {
     let t = OffsetDateTime::from_unix_timestamp((ms / 1000).try_into().ok()?).ok().filter(|_| ms > 0)?;
-    Some(t.to_offset(UtcOffset::local_offset_at(t).unwrap_or(UtcOffset::UTC)))
+    // In UTC when the local time would be past the year 9999.
+    Some(t.checked_to_offset(UtcOffset::local_offset_at(t).unwrap_or(UtcOffset::UTC)).unwrap_or(t))
 }
 
 pub fn thousands(n: usize) -> String {
@@ -587,6 +588,12 @@ fn columns(width: f32, last: u64) -> Vec<(Column, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cookie may run out in the year 9999.
+    #[test]
+    fn a_date_at_the_end_of_time_is_shown() {
+        assert!(day_and_clock(253_402_300_799_000).contains("9999"));
+    }
 
     #[test]
     fn rows_are_found_and_sorted_quickly_and_correctly() {

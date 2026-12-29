@@ -613,12 +613,35 @@ impl Proxy {
     /// Decrypts a TLS client. HTTP/1.1 is read as HTTP when `http` is set; anything else
     /// (HTTP/2, gRPC, other protocols) is passed through and recorded as a stream.
     async fn tls(&self, client: BufReader<TcpStream>, t: Target, http: bool) -> io::Result<()> {
+        // Off, perhaps since the client connected: not one handshake of ours.
+        if !self.store.is_recording() {
+            return self.pass(client, &Target { tls: false, ..t }, &[]).await;
+        }
         let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), client).await?;
         self.handshake(start, t, http).await
     }
 
     /// The rest of `tls`, once the client's first message is in.
     pub async fn handshake(
+        &self,
+        start: StartHandshake<BufReader<TcpStream>>,
+        t: Target,
+        http: bool,
+    ) -> io::Result<()> {
+        // What was decrypted cannot be handed on as it came. Switched off, such a connection ends, after a moment for
+        // what was held to be sent on; the app's next one passes untouched.
+        let mut on = self.store.recording.subscribe();
+        let off = async {
+            let _ = on.wait_for(|on| !*on).await;
+            tokio::time::sleep(LINGER).await;
+        };
+        tokio::select! {
+            done = self.decrypted(start, t, http) => done,
+            () = off => Ok(()),
+        }
+    }
+
+    async fn decrypted(
         &self,
         start: StartHandshake<BufReader<TcpStream>>,
         mut t: Target,
@@ -747,9 +770,10 @@ impl Proxy {
     }
 
     /// The proxy is off: bytes go both ways untouched, until it is switched on. The client then connects again, and
-    /// is looked at.
-    async fn pass(&self, mut client: BufReader<TcpStream>, t: &Target) -> io::Result<()> {
+    /// is looked at. `read` is what was already taken from the client.
+    pub async fn pass(&self, mut client: BufReader<TcpStream>, t: &Target, read: &[u8]) -> io::Result<()> {
         let (mut server, _) = self.connect(t, Vec::new()).await?;
+        server.write_all(read).await?;
         let mut on = self.store.recording.subscribe();
         tokio::select! {
             done = tokio::io::copy_bidirectional(&mut client, &mut server) => done.map(drop),
@@ -760,7 +784,7 @@ impl Proxy {
     /// After CONNECT or SOCKS: the client's first byte tells TLS, HTTP and other protocols apart.
     async fn tunnel(&self, mut client: BufReader<TcpStream>, t: Target) -> io::Result<()> {
         if !self.store.is_recording() {
-            return self.pass(client, &t).await;
+            return self.pass(client, &t, &[]).await;
         }
         if let Some(server) = self.server_first(&mut client, &t).await {
             return self.join(Box::new(client), server, t, "tcp").await;
@@ -826,6 +850,10 @@ impl Proxy {
         let (tx, rx) = oneshot::channel();
         {
             let mut i = self.intercept.lock().unwrap();
+            // The body may have been long in coming: holding, or the whole proxy, may be off by now.
+            if !i.on || !self.store.is_recording() {
+                return Some(request);
+            }
             i.next += 1;
             let id = i.next;
             i.held.push(Held { id, url, request, reply: tx });
@@ -954,7 +982,7 @@ impl Proxy {
             };
             // Outside a tunnel the client's next request may be for another server, so it stops at one answer.
             let hear = |flow: &Flow, head: &Head| {
-                if heard {
+                if heard && self.store.is_recording() {
                     self.jar.lock().unwrap().received(flow, head, cookies::now());
                 }
             };

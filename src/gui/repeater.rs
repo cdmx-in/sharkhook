@@ -6,8 +6,8 @@ use std::{
     time::Instant,
 };
 
-use eframe::egui::{Key, Modifiers, Ui};
-use tokio::task::AbortHandle;
+use eframe::egui::{Key, Label, Modifiers, RichText, Ui};
+use tokio::{runtime::Handle, task::AbortHandle};
 
 use super::{
     App, Hand,
@@ -19,7 +19,7 @@ use super::{
 use crate::{
     proxy::{Proxy, Target},
     send::{self, Answer, Kept},
-    store::changed,
+    store::{changed, clean},
 };
 
 const BLANK: &str = "GET / HTTP/1.1\nHost: example.com\nUser-Agent: SharkHook\nAccept: */*\n\n";
@@ -31,13 +31,26 @@ const HOPS: usize = 10;
 struct Attempt {
     address: String,
     text: String,
+    /// What `text` was made from, or all of a request that cannot be edited.
+    original: Arc<[u8]>,
     answer: Answer,
+    /// The `Cookie` header that went out, when it was not the request's own.
+    cookie: Option<String>,
     /// The request after it, when the answer is a redirect.
-    next: Option<(Target, Vec<u8>)>,
+    next: Option<Next>,
 }
 
+/// A request to send: where to, as it can be edited, and as it goes out.
+type Next = (Target, Vec<u8>, Vec<u8>);
+
 /// A request that was sent and its answer: more than one when redirects were followed.
-type Hop = (Target, Vec<u8>, Answer);
+struct Hop {
+    target: Target,
+    request: Vec<u8>,
+    /// The request with the cookies of the jar, and of the redirect that led to it.
+    sent: Vec<u8>,
+    answer: Answer,
+}
 
 struct Done {
     hops: Vec<Hop>,
@@ -54,25 +67,50 @@ struct Waiting {
     /// What was typed, shown again for a request that was sent as typed.
     address: String,
     text: String,
+    original: Arc<[u8]>,
 }
 
-/// Sends a request, and the ones it is redirected to when `follow` says so.
-async fn run(proxy: Arc<Proxy>, mut target: Target, mut request: Vec<u8>, follow: bool, mut kept: Kept) -> Done {
+/// The request a redirect asks for, from the one before as edited (`request`) and as sent.
+fn after(from: &Target, request: &[u8], sent: &[u8], answer: &[u8]) -> Option<Next> {
+    let (to, next) = send::redirect(from, request, answer)?;
+    let wire = send::carry_cookies(from, sent, answer, &to, &next);
+    Some((to, next, wire))
+}
+
+/// The cookies a request went out with, to be read.
+fn cookie_line(request: &[u8]) -> String {
+    let end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(request.len());
+    let head = String::from_utf8_lossy(&request[..end]);
+    let cookie = |l: &&str| l.split_once(':').is_some_and(|h| h.0.eq_ignore_ascii_case("cookie"));
+    let lines: Vec<&str> = head.split("\r\n").filter(cookie).collect();
+    if lines.is_empty() { "no Cookie header".into() } else { clean(&lines.join("; ")) }
+}
+
+/// Sends a request, and the ones it is redirected to when `follow` says so. Cookies are added to `wire`, what goes
+/// out: the request that is edited stays as it is, for its address may be changed.
+async fn run(
+    proxy: Arc<Proxy>,
+    mut target: Target,
+    mut request: Vec<u8>,
+    mut wire: Vec<u8>,
+    follow: bool,
+    mut kept: Kept,
+) -> Done {
     let mut hops = Vec::new();
     loop {
-        let answer = match proxy.send(&target, &request, &mut kept, send::WAIT).await {
+        let sent = proxy.with_cookies(&target, &wire).unwrap_or(wire);
+        let answer = match proxy.send(&target, &sent, &mut kept, send::WAIT).await {
             Ok(answer) => answer,
             Err(e) => return Done { hops, failed: Some(e), kept },
         };
-        proxy.hear(&target, &request, &answer.bytes);
+        proxy.hear(&target, &sent, &answer.bytes);
         let next = (follow && hops.len() < HOPS)
-            .then(|| send::redirect(&target, &request, &answer.bytes))
+            .then(|| after(&target, &request, &sent, &answer.bytes))
             .flatten()
-            .filter(|(to, next)| proxy.may_follow(&target, to, next));
-        hops.push((target, request, answer));
+            .filter(|(to, next, _)| proxy.may_follow(&target, to, next));
+        hops.push(Hop { target, request, sent, answer });
         let Some(next) = next else { return Done { hops, failed: None, kept } };
-        (target, request) = next;
-        request = proxy.with_cookies(&target, &request).unwrap_or(request);
+        (target, request, wire) = next;
     }
 }
 
@@ -82,7 +120,7 @@ struct Tab {
     address: String,
     text: String,
     /// The captured request it started as, or nothing: its line ends are kept.
-    original: Vec<u8>,
+    original: Arc<[u8]>,
     keep_length: bool,
     history: Vec<Attempt>,
     /// Which attempt is shown.
@@ -100,7 +138,16 @@ impl Tab {
         !self.original.is_empty() && send::editable(&self.original).is_none()
     }
 
-    fn send(&mut self, app: &App, follow: bool) {
+    /// What is on the screen, as bytes.
+    fn request(&self) -> Vec<u8> {
+        if self.fixed() {
+            self.original.to_vec()
+        } else {
+            send::wire_bytes(&self.text, &self.original, !self.keep_length)
+        }
+    }
+
+    fn send(&mut self, proxy: &Arc<Proxy>, runtime: &Handle, follow: bool) {
         let target = match send::target(&self.address) {
             Ok(target) => target,
             Err(e) => {
@@ -108,33 +155,23 @@ impl Tab {
                 return;
             }
         };
-        let mut request = if self.fixed() {
-            self.original.clone()
-        } else {
-            send::wire_bytes(&self.text, &self.original, !self.keep_length)
-        };
-        // What is added is shown: the request on the screen is the one that was sent.
-        if let Some(with) = app.proxy.with_cookies(&target, &request) {
-            request = with;
-            if !self.fixed() {
-                self.text = send::editable(&request).unwrap_or_default();
-            }
-        }
-        self.launch(app, target, request, follow);
+        let request = self.request();
+        self.launch(proxy, runtime, (target, request.clone(), request), follow);
     }
 
-    /// Sends exactly this to exactly there.
-    fn launch(&mut self, app: &App, target: Target, request: Vec<u8>, follow: bool) {
+    /// Sends exactly this to exactly there, with the cookies for there.
+    fn launch(&mut self, proxy: &Arc<Proxy>, runtime: &Handle, (target, request, wire): Next, follow: bool) {
         self.error.clear();
         let slot = Slot::default();
-        let (proxy, out, kept) = (app.proxy.clone(), slot.clone(), self.kept.take());
-        let task = app.runtime.spawn(async move {
-            let done = run(proxy, target, request, follow, kept).await;
+        let (proxy, out, kept) = (proxy.clone(), slot.clone(), self.kept.take());
+        let task = runtime.spawn(async move {
+            let done = run(proxy, target, request, wire, follow, kept).await;
             *out.lock().unwrap() = Some(done);
             changed();
         });
-        let (address, text) = (self.address.clone(), self.text.clone());
-        self.waiting = Some(Waiting { since: Instant::now(), task: task.abort_handle(), slot, address, text });
+        let (address, text, original) = (self.address.clone(), self.text.clone(), self.original.clone());
+        let task = task.abort_handle();
+        self.waiting = Some(Waiting { since: Instant::now(), task, slot, address, text, original });
     }
 
     fn receive(&mut self) {
@@ -143,41 +180,38 @@ impl Tab {
         let Some(waiting) = self.waiting.take() else { return };
         self.kept = done.kept;
         self.followed = done.hops.len().saturating_sub(1);
-        let mut first = true;
-        for (target, request, answer) in done.hops {
-            let (address, text) = if std::mem::take(&mut first) {
-                (waiting.address.clone(), waiting.text.clone())
+        let untouched = self.address == waiting.address && self.text == waiting.text;
+        let answered = !done.hops.is_empty();
+        for (i, Hop { target, request, sent, answer }) in done.hops.into_iter().enumerate() {
+            let next = after(&target, &request, &sent, &answer.bytes);
+            let cookie = (sent != request).then(|| cookie_line(&sent));
+            let (address, text, original) = if i == 0 {
+                (waiting.address.clone(), waiting.text.clone(), waiting.original.clone())
             } else {
-                (send::address(&target), send::editable(&request).unwrap_or_default())
+                (send::address(&target), send::editable(&request).unwrap_or_default(), request.into())
             };
-            let next = send::redirect(&target, &request, &answer.bytes);
-            self.history.push(Attempt { address, text, answer, next });
+            self.history.push(Attempt { address, text, original, answer, cookie, next });
         }
         // ponytail: the last 50 only, each may hold 8 MiB.
         let over = self.history.len().saturating_sub(50);
         self.history.drain(..over);
-        if let Some(e) = done.failed {
-            self.error = format!("The request could not be sent: {e}.");
+        // The last request and its answer, side by side. What was typed while waiting stays, and so does the screen
+        // when nothing came back.
+        if answered {
+            self.at = self.history.len() - 1;
+            if untouched {
+                self.go(self.at);
+            }
         }
-        // The last request and its answer, side by side.
-        if !self.history.is_empty() {
-            self.go_to_answer(self.history.len() - 1);
-        }
-    }
-
-    fn go_to_answer(&mut self, to: usize) {
-        let error = std::mem::take(&mut self.error);
-        self.go(to);
-        self.error = error;
+        self.error = done.failed.map_or(String::new(), |e| format!("The request could not be sent: {e}."));
     }
 
     fn go(&mut self, to: usize) {
         if let Some(attempt) = self.history.get(to) {
             self.at = to;
-            // A request that cannot be edited has no text to put back.
-            if !attempt.text.is_empty() {
-                (self.address, self.text) = (attempt.address.clone(), attempt.text.clone());
-            }
+            // All three together: what is sent next is what is shown, to the address shown.
+            (self.address, self.text) = (attempt.address.clone(), attempt.text.clone());
+            self.original = attempt.original.clone();
             self.error.clear();
         }
     }
@@ -199,7 +233,8 @@ impl Repeater {
     pub fn add(&mut self, target: &Target, request: Vec<u8>) {
         self.made += 1;
         let text = send::editable(&request).unwrap_or_default();
-        let tab = Tab { number: self.made, address: send::address(target), text, original: request, ..Tab::default() };
+        let original = request.into();
+        let tab = Tab { number: self.made, address: send::address(target), text, original, ..Tab::default() };
         self.tabs.push(tab);
         self.now = self.tabs.len() - 1;
     }
@@ -259,7 +294,7 @@ impl Repeater {
                     tab.waiting = None;
                 }
             } else if button(ui, Look::Primary, icon::SEND, "Send").on_hover_text("Ctrl+Enter").clicked() || send_key {
-                tab.send(app, !self.stay);
+                tab.send(&app.proxy, &app.runtime, !self.stay);
             }
             let older = tab.at > 0;
             if enabled(ui, older, Look::Plain, icon::LEFT, "").on_hover_text("The request before").clicked() {
@@ -278,8 +313,8 @@ impl Repeater {
             }
             let mut follow = !self.stay;
             switch(ui, &mut follow, c.accent, "Redirects").on_hover_text(
-                "Follows redirects as a browser does, on the same server or within your scope. Each step stays in \
-                 the history.",
+                "Follows redirects as a browser does, on the same server or within your scope, and never from HTTPS \
+                 to HTTP. Each step stays in the history.",
             );
             self.stay = !follow;
             let mut jar = app.proxy.jar.lock().unwrap();
@@ -296,12 +331,7 @@ impl Repeater {
                 && let Ok(target) = send::target(&tab.address)
             {
                 // What cannot be edited here is handed on as it is, and Intruder says why it cannot take it.
-                let request = if tab.fixed() {
-                    tab.original.clone()
-                } else {
-                    send::wire_bytes(&tab.text, &tab.original, !tab.keep_length)
-                };
-                app.hand(Hand::Intruder(target, request));
+                app.hand(Hand::Intruder(target, tab.request()));
             }
             if let Some(attempt) = tab.history.get(tab.at)
                 && button(ui, Look::Quiet, icon::UDP, if room > 900.0 { "Compare" } else { "" })
@@ -327,13 +357,13 @@ impl Repeater {
                     older.push_str(&format!(", after {} redirect{s}", tab.followed));
                 }
                 soft(ui, older);
-                if let Some((to, request)) = attempt.next.clone() {
-                    let tip = format!("Send the request this answer asks for, to {}", send::address(&to));
+                if let Some(next) = attempt.next.clone() {
+                    let tip = format!("Send the request this answer asks for, to {}", send::address(&next.0));
                     if button(ui, Look::Plain, icon::RIGHT, "Follow redirect").on_hover_text(tip).clicked() {
-                        tab.address = send::address(&to);
-                        let request = app.proxy.with_cookies(&to, &request).unwrap_or(request);
-                        tab.text = send::editable(&request).unwrap_or_else(|| tab.text.clone());
-                        tab.launch(app, to, request, !self.stay);
+                        tab.address = send::address(&next.0);
+                        tab.text = send::editable(&next.1).unwrap_or_default();
+                        tab.original = next.1.as_slice().into();
+                        tab.launch(&app.proxy, &app.runtime, next, !self.stay);
                     }
                 }
             } else {
@@ -350,6 +380,11 @@ impl Repeater {
                 ui.horizontal(|ui| {
                     heading(ui, c.info, "Request");
                     ui.allocate_space(eframe::egui::vec2(0.0, 26.0));
+                    // Said here and not written into the editor.
+                    if let Some(line) = tab.history.get(tab.at).and_then(|a| a.cookie.as_ref()) {
+                        let text = RichText::new(format!("Sent with {line}")).size(12.5).color(c.soft);
+                        ui.add(Label::new(text).truncate());
+                    }
                 });
                 if tab.fixed() {
                     callout(
@@ -378,7 +413,113 @@ impl Repeater {
         let bytes = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}".to_vec();
         let answer = Answer { bytes, status: 200, millis: 12, cut: false };
         let tab = &mut self.tabs[self.now];
-        let next = Some((target, b"GET /b HTTP/1.1\r\n\r\n".to_vec()));
-        tab.history.push(Attempt { address: tab.address.clone(), text: tab.text.clone(), answer, next });
+        let next = Some((target, b"GET /b HTTP/1.1\r\n\r\n".to_vec(), Vec::new()));
+        let cookie = Some(format!("Cookie: session={}", "0123456789abcdef".repeat(8)));
+        let (address, text, original) = (tab.address.clone(), tab.text.clone(), tab.original.clone());
+        tab.history.push(Attempt { address, text, original, answer, cookie, next });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
+    use super::*;
+    use crate::{ca::Ca, store::Store};
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+    /// A server that gives this answer to whatever it is sent, and passes on what that was.
+    async fn server(answer: &str) -> (Target, mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = send::target(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let answer = answer.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let mut buf = vec![0; 4096];
+                let n = peer.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = peer.write_all(answer.as_bytes()).await;
+            }
+        });
+        (at, rx)
+    }
+
+    async fn answered(tab: &mut Tab) {
+        while tab.waiting.as_ref().is_some_and(|w| w.slot.lock().unwrap().is_none()) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tab.receive();
+    }
+
+    fn holds(tab: &Tab, what: &str) -> bool {
+        String::from_utf8_lossy(&tab.request()).contains(what)
+    }
+
+    #[tokio::test]
+    async fn the_next_send_takes_no_secret_to_another_server_and_typing_is_not_undone() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-repeater-{}", std::process::id()));
+        let proxy = Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false);
+        let (proxy, runtime) = (Arc::new(proxy), Handle::current());
+
+        // A binary request with a password, sent on by a redirect to another server.
+        let (end, _) = server(OK).await;
+        let moved =
+            format!("HTTP/1.1 302 Found\r\nLocation: {}/next\r\nContent-Length: 0\r\n\r\n", send::address(&end));
+        let (start, _) = server(&moved).await;
+        let original = b"POST / HTTP/1.1\r\nAuthorization: secret\r\nContent-Length: 1\r\n\r\n\xff";
+        let mut tab = Tab { address: send::address(&start), original: original.as_slice().into(), ..Tab::default() };
+        tab.send(&proxy, &runtime, true);
+        answered(&mut tab).await;
+        assert_eq!((tab.history.len(), &tab.address), (2, &send::address(&end)), "{}", tab.error);
+        assert!(!holds(&tab, "secret"), "the password would be sent to where the redirect led");
+        tab.go(0);
+        assert!(tab.address == send::address(&start) && holds(&tab, "secret"));
+
+        // The jar's cookies go out, and do not get into the editor.
+        let (home, mut seen) = server(OK).await;
+        proxy.hear(&home, b"GET / HTTP/1.1\r\n\r\n", b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=jar\r\n\r\n");
+        let typed = "GET / HTTP/1.1\nHost: x\n\n";
+        let mut tab = Tab { address: send::address(&home), text: typed.into(), ..Tab::default() };
+        tab.send(&proxy, &runtime, true);
+        answered(&mut tab).await;
+        assert!(seen.recv().await.unwrap().contains("sid=jar"));
+        assert!(!holds(&tab, "sid=jar"), "a change of address would take the cookie along: {}", tab.text);
+
+        // Nor does a cookie set on the way, which goes along with the redirect.
+        let (end, mut seen) = server(OK).await;
+        let moved = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {}\r\nSet-Cookie: step=two\r\nContent-Length: 0\r\n\r\n",
+            send::address(&end)
+        );
+        let (start, _) = server(&moved).await;
+        (tab.address, tab.text) = (send::address(&start), typed.into());
+        tab.send(&proxy, &runtime, true);
+        answered(&mut tab).await;
+        assert!(seen.recv().await.unwrap().contains("step=two"));
+        assert_eq!(tab.address, send::address(&end));
+        assert!(!holds(&tab, "step=two") && !holds(&tab, "sid=jar"), "{}", tab.text);
+        assert!(tab.history[tab.at].cookie.as_ref().unwrap().contains("step=two"));
+
+        // A send that fails leaves what is on the screen.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let (address, edited) = (format!("http://{closed}"), "GET /edited HTTP/1.1\n\n".to_string());
+        (tab.address, tab.text) = (address.clone(), edited.clone());
+        tab.send(&proxy, &runtime, true);
+        answered(&mut tab).await;
+        assert!(!tab.error.is_empty());
+        assert_eq!((&tab.address, &tab.text), (&address, &edited));
+        // So does an answer, for what was typed while waiting for it.
+        tab.address = send::address(&home);
+        tab.send(&proxy, &runtime, true);
+        tab.text = "typed meanwhile".into();
+        answered(&mut tab).await;
+        assert_eq!((tab.text.as_str(), tab.history.len()), ("typed meanwhile", 4));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

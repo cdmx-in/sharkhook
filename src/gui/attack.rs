@@ -740,7 +740,7 @@ impl Intruder {
                     ui.set_width(200.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     if !row.request.is_empty() && item(ui, false, icon::RESEND, "Send to Repeater").clicked() {
-                        self.to_repeater = Some(row.request.to_vec());
+                        self.to_repeater = Some(job.typed(row.n));
                         ui.close();
                     }
                     if item(ui, false, icon::COPY, "Copy payload").clicked() {

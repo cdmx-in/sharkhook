@@ -15,11 +15,12 @@ mod widgets;
 
 use std::{
     cell::RefCell,
+    fs::{File, TryLockError},
     io,
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eframe::egui::{
@@ -35,7 +36,7 @@ use crate::{
     proxy::{DEFAULT_LISTEN, Mode, Proxy, Target},
     scope::Scope,
     send,
-    store::{ON_CHANGE, changed, joined, warn},
+    store::{ON_CHANGE, changed, joined, private_file, warn},
 };
 use detail::{Detail, Share, Start};
 use dialogs::{Devices, Dialog, Form, Said};
@@ -162,16 +163,11 @@ pub fn run(
     if let Some(problem) = problem {
         app.notices.say("start", Tone::Bad, problem);
     }
-    // A project that keeps nothing is emptied when the window closes, and when it opens, for what a crash left.
+    // A project that keeps nothing is emptied when its last window closes, and when one opens, for what a crash left.
     let proxy = app.proxy.clone();
-    let discard = move || {
-        if !proxy.store.keeps()
-            && let Err(e) = proxy.store.clear()
-        {
-            warn(format!("the recorded traffic could not be deleted: {e}"));
-        }
-    };
-    discard();
+    let lock = proxy.store.dir.join("windows.lock");
+    let windows = private_file().create(true).truncate(false).write(true).open(lock).ok();
+    discard(&proxy, windows.as_ref(), false);
     let gui = Gui::new(app);
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
@@ -190,8 +186,33 @@ pub fn run(
             Ok(Box::new(gui))
         }),
     );
-    discard();
+    discard(&proxy, windows.as_ref(), true);
     done
+}
+
+/// Deletes what a project that keeps nothing has recorded, unless another window has it open: its captures are in
+/// use. Every window holds the lock on `windows`, shared, until it is `closing`.
+fn discard(proxy: &Proxy, windows: Option<&File>, closing: bool) {
+    // Where files cannot be locked, delete rather than keep.
+    let alone = windows.is_none_or(|lock| {
+        let _ = lock.unlock();
+        !matches!(lock.try_lock(), Err(TryLockError::WouldBlock))
+    });
+    if alone && !proxy.store.keeps() {
+        // The listeners run until the program ends: from here on they write nothing.
+        if closing {
+            proxy.store.recording.send_replace(false);
+        }
+        if let Err(e) = proxy.store.clear() {
+            warn(format!("the recorded traffic could not be deleted: {e}"));
+        }
+    }
+    if let Some(lock) = windows {
+        let _ = lock.unlock();
+        if !closing {
+            let _ = lock.lock_shared();
+        }
+    }
 }
 
 /// A double-clicked Windows program gets its own console window; close it.
@@ -295,13 +316,16 @@ impl App {
             let proxy = self.proxy.clone();
             // Not a runtime task: closing the window must not wait for the browser.
             std::thread::spawn(move || {
-                match browser::run(&program, addr, &proxy.ca.key_hash(), &proxy.store.dir, &[]) {
-                    // What was logged in only as long as the browser was open is not any more.
-                    Ok(()) => {
-                        proxy.jar.lock().unwrap().end_session();
-                        changed();
-                    }
-                    Err(e) => notices.say("browser", Tone::Bad, e.to_string()),
+                let started = Instant::now();
+                let done = browser::run(&program, addr, &proxy.ca.key_hash(), &proxy.store.dir, &[]);
+                // Closed, crashed or killed: what was logged in only as long as it was open is not any more. Not when
+                // it never ran, as when a second start hands over to the browser that is open.
+                if started.elapsed() >= Duration::from_secs(3) {
+                    proxy.jar.lock().unwrap().end_session();
+                    changed();
+                }
+                if let Err(e) = done {
+                    notices.say("browser", Tone::Bad, e.to_string());
                 }
             });
             return;
@@ -1064,6 +1088,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_the_last_window_empties_a_project_that_keeps_nothing() {
+        let rig = Rig::new("windows", vec2(800.0, 600.0));
+        let proxy = &rig.gui.app.proxy;
+        proxy.store.set_keeps(false).unwrap();
+        let lock = proxy.store.dir.join("windows.lock");
+        let open = || private_file().create(true).truncate(false).write(true).open(&lock).unwrap();
+        let (this, other) = (open(), open());
+        other.lock_shared().unwrap();
+        rig.flow(Flow { kind: "http".into(), host: "a.test".into(), ..Flow::default() }, b"", b"");
+        discard(proxy, Some(&this), false);
+        assert_eq!(proxy.store.flows().len(), 1, "another window's captures");
+        drop(other);
+        discard(proxy, Some(&this), true);
+        assert!(proxy.store.flows().is_empty() && !proxy.store.is_recording());
     }
 
     /// The whole of a message can be selected and copied, not one line of it.

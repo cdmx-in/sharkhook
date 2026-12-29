@@ -290,7 +290,12 @@ pub fn set_out(message: &[u8], pretty: bool, most: usize) -> String {
     if pretty {
         let (head, body) = decode::unpacked(message);
         text.push_str(&String::from_utf8_lossy(&head[..head.len().min(most)]));
-        match decode::text(&body[..body.len().min(most)]) {
+        let mut end = body.len().min(most);
+        // Not through the middle of a character, or text would pass for binary.
+        while end < body.len() && end > most.saturating_sub(3) && body[end] & 0xc0 == 0x80 {
+            end -= 1;
+        }
+        match decode::text(&body[..end]) {
             Some(body) if body.trim_start().starts_with(['{', '[']) => text.push_str(&decode::pretty_json(body)),
             Some(body) => text.push_str(body),
             None if body.is_empty() => {}
@@ -568,6 +573,8 @@ mod tests {
         assert_eq!(shown(b"a\0b\rc\td", false), "a.b.c\td");
         assert!(shown(&vec![b'a'; SHOWN + 1], false).ends_with("Copy takes all of it)"));
         assert_eq!(shown(&vec![b'\n'; LINES * 2], false).lines().count(), LINES + 1);
+        let long = format!("HTTP/1.1 200 OK\r\n\r\na{}", "é".repeat(MOST / 2));
+        assert!(!set_out(long.as_bytes(), true, MOST).contains("binary"), "cut inside a character");
         assert_eq!(hex_text(b"Hi\0"), format!("00000000  {:<48} Hi.\n", "48 69 00 "));
         let (job, matching) = coloured("é: 1\nb: needle\nneedle", "NEEDLE", 100.0, super::super::theme::of(true));
         assert_eq!((job.text.as_str(), matching), ("é: 1\nb: needle\nneedle", vec![5, 15]));

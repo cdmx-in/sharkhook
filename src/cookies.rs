@@ -148,15 +148,16 @@ fn rewrite(request: &[u8], change: impl FnOnce(&mut Vec<(String, String)>)) -> O
     let mut pairs: Vec<(String, String)> = typed
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .map(|p| p.split_once('=').map_or((p.to_string(), String::new()), |(n, v)| (n.into(), v.into())))
+        // The name, and the rest with its `=`, which an empty value has and a bare name has not.
+        .map(|p| p.split_at(p.find('=').unwrap_or(p.len())))
+        .map(|(n, v)| (n.to_string(), v.to_string()))
         .collect();
     let before = pairs.clone();
     change(&mut pairs);
     if pairs == before || head.split("\r\n").any(|l| cookie(l) && l.contains(crate::intruder::MARK)) {
         return None;
     }
-    let joined: Vec<String> =
-        pairs.iter().map(|(n, v)| if v.is_empty() { n.clone() } else { format!("{n}={v}") }).collect();
+    let joined: Vec<String> = pairs.iter().map(|(n, v)| format!("{n}{v}")).collect();
     let header = (!joined.is_empty()).then(|| format!("Cookie: {}", joined.join("; ")));
     let mut header = header.as_deref();
     let mut lines: Vec<&str> = Vec::new();
@@ -172,9 +173,10 @@ fn rewrite(request: &[u8], change: impl FnOnce(&mut Vec<(String, String)>)) -> O
 }
 
 fn put(pairs: &mut Vec<(String, String)>, cookie: &Cookie) {
+    let value = format!("={}", cookie.value);
     match pairs.iter_mut().find(|p| p.0 == cookie.name) {
-        Some(pair) => pair.1 = cookie.value.clone(),
-        None => pairs.push((cookie.name.clone(), cookie.value.clone())),
+        Some(pair) => pair.1 = value,
+        None => pairs.push((cookie.name.clone(), value)),
     }
 }
 
@@ -211,7 +213,11 @@ impl Jar {
                     continue;
                 }
                 seen.push(name);
+                // With one name twice, this value may be the host's own: it is not to reach the hosts beside it.
+                let named = |p: &&str| p.trim().split_once('=').is_some_and(|p| p.0 == name);
+                let twice = line.split(';').filter(named).nth(1).is_some();
                 let held = self.cookies.iter_mut().filter(|c| c.name == name && c.goes_to(flow));
+                let held = held.filter(|c| c.host_only || !twice);
                 match held.max_by_key(|c| c.path.len()) {
                     Some(cookie) => cookie.value = value.to_string(),
                     None => self.keep(Cookie {
@@ -220,7 +226,8 @@ impl Jar {
                         domain: flow.host.to_ascii_lowercase(),
                         host_only: true,
                         path: "/".into(),
-                        secure: false,
+                        // What was held back from plain HTTP still is.
+                        secure: flow.kind == "https",
                         expires: None,
                     }),
                 }
@@ -311,6 +318,29 @@ mod tests {
         // Where Intruder is trying values, nothing is put in.
         let tried = "GET / HTTP/1.1\r\nCookie: sid=§0§\r\n\r\n";
         assert_eq!(sent(&jar, &flow("https", "app.a.test", "/"), tried), tried);
+    }
+
+    #[test]
+    fn what_the_app_holds_is_not_sent_further_than_it_came_from() {
+        let mut jar = Jar::default();
+        let get = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        let held = |line: &str| Head(format!("GET / HTTP/1.1\r\nCookie: {line}\r\n\r\n").into_bytes());
+        // Seen over HTTPS: never added over plain HTTP.
+        jar.sent(&flow("https", "a.test", "/"), &held("sid=1"));
+        assert_eq!(sent(&jar, &flow("http", "a.test", "/"), get), get);
+        // One name twice: one of them is this host's own, which its siblings are not to see.
+        let app = flow("https", "app.b.test", "/");
+        jar.received(&app, &head("Set-Cookie: id=wide; Domain=b.test; Path=/; Secure"), 1000);
+        jar.sent(&app, &held("id=mine; id=wide"));
+        let sibling = sent(&jar, &flow("https", "api.b.test", "/"), get);
+        assert_eq!(sibling, "GET / HTTP/1.1\r\nHost: x\r\nCookie: id=wide\r\n\r\n");
+        assert!(sent(&jar, &app, get).contains("id=mine"));
+        // An empty value keeps its sign.
+        let empty = "GET / HTTP/1.1\r\nCookie: a=; flag; sid=0\r\n\r\n";
+        assert_eq!(
+            sent(&jar, &flow("https", "a.test", "/"), empty),
+            "GET / HTTP/1.1\r\nCookie: a=; flag; sid=1\r\n\r\n"
+        );
     }
 
     #[test]

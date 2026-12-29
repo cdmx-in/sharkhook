@@ -64,8 +64,11 @@ impl Pattern {
         if flow.is_http() {
             (self.scheme.is_empty() || self.scheme == flow.kind) && flow.path.starts_with(&self.path)
         } else {
-            // A connection has no paths. Its server can be wanted; leaving out one path does not leave it out.
-            !self.out || (self.path.is_empty() && (self.scheme.is_empty() || self.scheme == flow.kind))
+            // A connection has no paths. Its server can be wanted; leaving out one path does not leave it out. Leaving
+            // out `https://host` leaves out its TLS connections.
+            let kind = self.scheme.is_empty() || self.scheme == flow.kind;
+            !self.out
+                || (matches!(self.path.as_str(), "" | "/") && (kind || (self.scheme == "https" && flow.kind == "tls")))
         }
     }
 }
@@ -136,6 +139,11 @@ impl Scope {
         found || !wanted
     }
 
+    /// Whether a line asks for it, and none leaves it out.
+    pub fn names(&self, flow: &Flow) -> bool {
+        self.patterns.iter().any(|p| !p.out) && self.allows(flow)
+    }
+
     pub fn records(&self, flow: &Flow) -> bool {
         !self.record_only || self.allows(flow)
     }
@@ -197,6 +205,12 @@ mod tests {
             "https://other.test/v2/",
         ] {
             assert!(!scope.allows(&flow(url)), "{url}");
+        }
+        // Leaving out a site leaves out the connections to it that were never read as HTTP.
+        for line in ["!https://a.test", "!https://a.test/"] {
+            scope.set(line);
+            assert!(!scope.allows(&flow("tls://a.test")), "{line}");
+            assert!(scope.allows(&flow("tcp://a.test")), "{line}");
         }
         assert_eq!(Scope::mistakes("a.test\n\nb.test:port\n!\ntwo words\n*"), [3, 4, 5]);
     }

@@ -251,7 +251,7 @@ pub fn redirect(from: &Target, request: &[u8], answer: &[u8]) -> Option<(Target,
         if (elsewhere && secret) || (becomes_get && of_body.contains(&name.as_str())) {
             continue;
         }
-        if name == "host" {
+        if elsewhere && name == "host" {
             out += &format!("Host: {host}\r\n");
         } else {
             out += line;
@@ -263,11 +263,17 @@ pub fn redirect(from: &Target, request: &[u8], answer: &[u8]) -> Option<(Target,
     if !becomes_get {
         out.extend_from_slice(body);
     }
-    // Cookies the answer sets go along: that is how a login leads to the page behind it.
+    Some((to, out))
+}
+
+/// `next` as it goes out to `to`, with the cookies set or taken away by the `answer` that led there: that is how a
+/// login leads to the page behind it. They are not part of the request as it is edited, which may be sent elsewhere.
+pub fn carry_cookies(from: &Target, request: &[u8], answer: &[u8], to: &Target, next: &[u8]) -> Vec<u8> {
+    let head = answer.windows(4).position(|w| w == b"\r\n\r\n").map_or(answer, |end| &answer[..end + 4]);
     let (asked, now) = (flow_of(from, request), cookies::now());
-    let set: Vec<_> = head.values("set-cookie").iter().filter_map(|l| cookies::parse(l, &asked, now)).collect();
-    let next = flow_of(&to, &out);
-    Some((to, cookies::follow(&set, &next, out, now)))
+    let set = Head(head.to_vec()).values("set-cookie");
+    let set: Vec<_> = set.iter().filter_map(|l| cookies::parse(l, &asked, now)).collect();
+    cookies::follow(&set, &flow_of(to, next), next.to_vec(), now)
 }
 
 /// Where requests may go when a program asks for them: this machine, and the hosts named here. `*.a.test` stands
@@ -381,9 +387,10 @@ impl Proxy {
     }
 
     /// Whether a redirect may be followed without asking: on the same server, or to an address the user's scope names.
+    /// Never from HTTPS to plain HTTP, where what was sent would go in the open.
     pub fn may_follow(&self, from: &Target, to: &Target, request: &[u8]) -> bool {
         let scope = self.scope.lock().unwrap();
-        from.host.eq_ignore_ascii_case(&to.host) || (scope.len() > 0 && scope.allows(&flow_of(to, request)))
+        (to.tls || !from.tls) && (from.host.eq_ignore_ascii_case(&to.host) || scope.names(&flow_of(to, request)))
     }
 
     /// Sends `request` to `target` exactly as given, over the `kept` connection if it is still good.
@@ -521,7 +528,9 @@ mod tests {
                      Cookie: old=1\r\n\r\nu=1";
         let answer = |status, more: &str| format!("HTTP/1.1 {status} Found\r\n{more}\r\n\r\n").into_bytes();
         let go = |status, more: &str| {
-            let (to, next) = redirect(&from, post, &answer(status, more))?;
+            let answer = answer(status, more);
+            let (to, next) = redirect(&from, post, &answer)?;
+            let next = carry_cookies(&from, post, &answer, &to, &next);
             Some((address(&to), String::from_utf8(next).unwrap()))
         };
         // A login: POST becomes GET without its body, and takes the new cookie along.
@@ -541,6 +550,28 @@ mod tests {
             assert!(go(status, &format!("Location: {location}")).is_none(), "{status} {location}");
         }
         assert!(go(302, "X: y").is_none());
+    }
+
+    #[test]
+    fn a_redirect_is_followed_on_its_own_only_where_it_is_safe() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-follow-{}", std::process::id()));
+        let store = crate::store::Store::open(&dir).unwrap();
+        let proxy = Proxy::new(store, crate::ca::Ca::load_or_create(&dir).unwrap(), false);
+        let at = |a: &str| target(a).unwrap();
+        let may = |from, to| proxy.may_follow(&at(from), &at(to), b"POST /login HTTP/1.1\r\n\r\n");
+        assert!(may("http://a.test", "https://a.test"));
+        assert!(!may("https://a.test", "http://a.test"), "down to plain HTTP");
+        proxy.scope.lock().unwrap().set("!ads.test");
+        assert!(!may("https://a.test", "https://evil.test"), "a scope that only leaves out names nothing");
+        proxy.scope.lock().unwrap().set("*.test\n!ads.test");
+        assert!(may("https://a.test", "https://b.test") && !may("https://a.test", "https://ads.test"));
+        assert!(!may("https://a.test", "http://b.test"), "down to plain HTTP");
+        std::fs::remove_dir_all(dir).unwrap();
+        // A `Host` typed by hand stays with its server.
+        let from = at("https://a.test");
+        let answer = b"HTTP/1.1 302 Found\r\nLocation: b\r\n\r\n";
+        let (_, next) = redirect(&from, b"GET /a HTTP/1.1\r\nHost: vhost.test\r\n\r\n", answer).unwrap();
+        assert_eq!(String::from_utf8_lossy(&next), "GET /b HTTP/1.1\r\nHost: vhost.test\r\n\r\n");
     }
 
     #[tokio::test]

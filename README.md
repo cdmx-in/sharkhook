@@ -101,7 +101,8 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 - The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder** and **Comparer**. Right-click a
   flow to send it to one, or to copy it as a `curl` command.
 - The **Proxy** switch turns recording off and on. Off, traffic passes straight through: nothing is decrypted,
-  recorded or held, and the test browser keeps working.
+  recorded or held, and the test browser keeps working. A connection that was being decrypted is closed, and the app's
+  next one passes untouched.
 - **Scope** takes the addresses you care about, one a line: `api.example.com`, `*.example.com`,
   `https://example.com/shop/`, and `!` in front to leave one out. Only those are listed and held, and, if you say so,
   recorded. Right-click a flow to add or leave out its host.

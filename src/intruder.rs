@@ -780,6 +780,11 @@ impl Job {
         send::wire_bytes(&text, &self.config.original, self.config.fix_length)
     }
 
+    /// Request `n` without what the cookie jar added to it, to be edited and perhaps sent elsewhere.
+    pub fn typed(&self, n: u64) -> Vec<u8> {
+        self.request(&self.slots(n))
+    }
+
     async fn one(&self, proxy: &Proxy, n: u64, kept: &mut send::Kept) {
         let slots = self.slots(n);
         let mut request = self.request(&slots);
