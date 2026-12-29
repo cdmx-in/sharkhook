@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
@@ -12,12 +12,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use tokio::sync::watch;
+
+use crate::websocket;
+
 /// Bytes kept per flow. Traffic past this is still forwarded, and the flow is marked as cut.
 const MAX_KEPT: u64 = 16 * 1024 * 1024;
 /// Bytes kept per project, so that recording cannot fill the disk.
 const MAX_PROJECT: u64 = 10 * 1024 * 1024 * 1024;
 /// Bytes in front of each record: side, time, length.
 const RECORD_HEAD: u64 = 13;
+/// A project with this file keeps no flows after the window is closed.
+const DISCARD: &str = "keep-nothing";
 
 #[derive(Clone, Default)]
 pub struct Flow {
@@ -53,6 +59,20 @@ impl Flow {
         self.kind == "http" || self.kind == "https"
     }
 
+    /// Whether it went on as a WebSocket. `upgraded to` is noted for what went on as something else.
+    pub fn is_websocket(&self) -> bool {
+        self.is_http() && self.status == 101 && !self.note.contains("upgraded to ")
+    }
+
+    /// Adds a word to the note, once.
+    pub fn add_note(&mut self, word: &str) {
+        if self.note.is_empty() {
+            self.note = word.into();
+        } else if !self.note.split(", ").any(|w| w == word) {
+            self.note = format!("{}, {word}", self.note);
+        }
+    }
+
     pub fn url(&self) -> String {
         let (kind, host, port) = (&self.kind, &self.host, self.port);
         let host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
@@ -81,7 +101,9 @@ pub fn joined(chunks: &[Chunk], from_client: bool) -> Vec<u8> {
 }
 
 struct Capture {
-    file: fs::File,
+    /// `None` for a flow that is not kept.
+    file: Option<fs::File>,
+    on: watch::Receiver<bool>,
     room: u64,
     used: Arc<AtomicU64>,
     cut_mark: Option<PathBuf>,
@@ -97,6 +119,9 @@ pub struct Rec {
 impl Rec {
     pub fn write(&self, data: &[u8]) -> io::Result<()> {
         let mut c = self.capture.lock().unwrap();
+        if c.file.is_none() || !*c.on.borrow() {
+            return Ok(());
+        }
         let n = (data.len() as u64).min(c.room) as usize;
         // An empty datagram is a record too.
         if c.room > 0 {
@@ -105,7 +130,9 @@ impl Rec {
             record.extend(now_ms().to_le_bytes());
             record.extend((n as u32).to_le_bytes());
             record.extend(&data[..n]);
-            c.file.write_all(&record)?;
+            if let Some(file) = &mut c.file {
+                file.write_all(&record)?;
+            }
             // Many tiny records take more room than their data.
             c.room = c.room.saturating_sub(record.len() as u64);
             c.used.fetch_add(record.len() as u64, Ordering::Relaxed);
@@ -128,6 +155,10 @@ pub struct Store {
     flows: Mutex<Vec<Flow>>,
     /// Goes up with every change to `flows`.
     version: AtomicU64,
+    /// Off: not one more byte is recorded, nothing is held, and new connections pass straight through the proxy.
+    pub recording: watch::Sender<bool>,
+    /// Flows below this number were cleared away; what still arrives for them is not wanted.
+    cleared: AtomicU64,
 }
 
 /// Control characters from traffic must not reach the index or a terminal.
@@ -189,26 +220,89 @@ impl Store {
             used: Arc::new(AtomicU64::new(used)),
             flows: Mutex::new(flows),
             version: AtomicU64::new(1),
+            recording: watch::Sender::new(true),
+            cleared: AtomicU64::new(0),
         })
+    }
+
+    pub fn was_cleared(&self, id: u64) -> bool {
+        id < self.cleared.load(Ordering::SeqCst)
+    }
+
+    pub fn is_recording(&self) -> bool {
+        *self.recording.borrow()
+    }
+
+    /// Whether the flows are still here when the window is opened again.
+    pub fn keeps(&self) -> bool {
+        !self.dir.join(DISCARD).exists()
+    }
+
+    pub fn set_keeps(&self, keep: bool) -> io::Result<()> {
+        match keep {
+            true => match fs::remove_file(self.dir.join(DISCARD)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+            false => private_file().write(true).create(true).truncate(true).open(self.dir.join(DISCARD)).map(drop),
+        }
+    }
+
+    /// Deletes every recorded flow. Exports and the rest of the folder stay.
+    pub fn clear(&self) -> io::Result<()> {
+        let mut flows = self.flows.lock().unwrap();
+        let mut failed = Ok(());
+        for entry in fs::read_dir(&self.dir)?.flatten() {
+            let path = entry.path();
+            let numbered = path.file_stem().is_some_and(|s| s.to_str().is_some_and(|s| s.parse::<u64>().is_ok()));
+            let capture = numbered && path.extension().is_some_and(|e| e == "cap" || e == "cut");
+            if (capture || entry.file_name() == "index.tsv")
+                && let Err(e) = fs::remove_file(&path)
+            {
+                failed = Err(e);
+            }
+        }
+        flows.clear();
+        self.used.store(0, Ordering::Relaxed);
+        self.cleared.store(self.next.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.version.fetch_add(1, Ordering::Relaxed);
+        drop(flows);
+        changed();
+        failed
     }
 
     fn path(&self, id: u64, ext: &str) -> PathBuf {
         self.dir.join(format!("{id}.{ext}"))
     }
 
+    fn recs(&self, file: Option<fs::File>, room: u64, cut_mark: Option<PathBuf>) -> (Rec, Rec) {
+        let on = self.recording.subscribe();
+        let capture = Arc::new(Mutex::new(Capture { file, on, room, used: self.used.clone(), cut_mark }));
+        (Rec { capture: capture.clone(), from_client: true }, Rec { capture, from_client: false })
+    }
+
     /// Returns the id and the writers for the client's and the server's bytes.
     pub fn new_flow(&self) -> io::Result<(u64, Rec, Rec)> {
+        self.new_flow_if(true)
+    }
+
+    /// The same. A flow that is not to be kept gets the id 0: what is written to it goes nowhere, and `add`
+    /// ignores it.
+    pub fn new_flow_if(&self, keep: bool) -> io::Result<(u64, Rec, Rec)> {
+        // Held while the file is made, so that clear() cannot miss it.
+        let _flows = self.flows.lock().unwrap();
+        if !keep || !self.is_recording() {
+            let (up, down) = self.recs(None, 0, None);
+            return Ok((0, up, down));
+        }
         loop {
             let id = self.next.fetch_add(1, Ordering::SeqCst);
             match private_file().write(true).create_new(true).open(self.path(id, "cap")) {
                 Ok(file) => {
-                    let used = self.used.clone();
-                    let full = used.load(Ordering::Relaxed) >= MAX_PROJECT;
+                    let full = self.used.load(Ordering::Relaxed) >= MAX_PROJECT;
                     let room = if full { 0 } else { MAX_KEPT };
-                    let capture = Capture { file, room, used, cut_mark: Some(self.path(id, "cut")) };
-                    let capture = Arc::new(Mutex::new(capture));
-                    let up = Rec { capture: capture.clone(), from_client: true };
-                    return Ok((id, up, Rec { capture, from_client: false }));
+                    let (up, down) = self.recs(Some(file), room, Some(self.path(id, "cut")));
+                    return Ok((id, up, down));
                 }
                 // Another SharkHook process is writing to the same project.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -218,11 +312,18 @@ impl Store {
     }
 
     pub fn add(&self, mut flow: Flow) {
+        if flow.id == 0 {
+            return;
+        }
         for field in [&mut flow.host, &mut flow.method, &mut flow.path, &mut flow.note] {
             *field = clean(field);
         }
         flow.ms = now_ms();
         let mut flows = self.flows.lock().unwrap();
+        // Under the lock: it may have been cleared away a moment ago.
+        if self.was_cleared(flow.id) {
+            return;
+        }
         self.save(&flow);
         let line = flow.summary();
         flows.push(flow);
@@ -240,7 +341,7 @@ impl Store {
         if let Some(flow) = flows.iter_mut().rfind(|f| f.id == id)
             && !flow.note.split(", ").any(|w| w == word)
         {
-            flow.note = if flow.note.is_empty() { word.into() } else { format!("{}, {word}", flow.note) };
+            flow.add_note(word);
             self.save(flow);
             self.version.fetch_add(1, Ordering::Relaxed);
         }
@@ -286,7 +387,15 @@ impl Store {
     }
 
     pub fn chunks(&self, id: u64) -> io::Result<Vec<Chunk>> {
-        let bytes = fs::read(self.path(id, "cap"))?;
+        self.chunks_from(id, &mut 0, u64::MAX)
+    }
+
+    /// What was recorded from `at` on, up to about `most` bytes of the file, and moves `at` past it.
+    pub fn chunks_from(&self, id: u64, at: &mut u64, most: u64) -> io::Result<Vec<Chunk>> {
+        let mut file = fs::File::open(self.path(id, "cap"))?;
+        file.seek(SeekFrom::Start(*at))?;
+        let mut bytes = Vec::new();
+        file.take(most).read_to_end(&mut bytes)?;
         let mut rest = bytes.as_slice();
         let mut chunks = Vec::new();
         // A half-written record at the end (live flow, or a killed process) is left out.
@@ -297,7 +406,21 @@ impl Store {
             chunks.push(Chunk { from_client: rest[0] == 0, ms, data: data.to_vec() });
             rest = &rest[13 + n..];
         }
+        if chunks.is_empty() && bytes.len() as u64 == most {
+            // One record is larger than that.
+            return self.chunks_from(id, at, u64::MAX);
+        }
+        *at += (bytes.len() - rest.len()) as u64;
         Ok(chunks)
+    }
+
+    /// What the client asked, without the messages it sent once the connection was a WebSocket.
+    pub fn request(&self, id: u64) -> io::Result<Vec<u8>> {
+        let mut chunks = self.chunks(id)?;
+        if self.get(id).is_some_and(|f| f.is_websocket()) {
+            chunks = websocket::opening(chunks);
+        }
+        Ok(joined(&chunks, true))
     }
 }
 
@@ -319,7 +442,32 @@ fn parse_line(line: &str) -> Option<Flow> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
+
+    #[test]
+    fn clearing_while_flows_are_opened_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-clearing-{}", std::process::id()));
+        let store = Store::open(&dir).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    store.new_flow().unwrap();
+                }
+            });
+            for _ in 0..300 {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                store.clear().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let files = fs::read_dir(&dir).unwrap().flatten();
+        let ids = files.filter_map(|e| e.path().file_stem()?.to_str()?.parse::<u64>().ok());
+        assert_eq!(ids.filter(|&id| store.was_cleared(id)).count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn records_are_limited_and_a_damaged_index_keeps_the_rest() {

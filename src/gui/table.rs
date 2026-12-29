@@ -8,13 +8,18 @@ use eframe::egui::{
 use time::{OffsetDateTime, UtcOffset};
 
 use super::{
+    Tool,
     theme::{bold, colors, icon, tint},
-    widgets::{Look, button, cell, depths, field, item, select, since_shown, soft},
+    widgets::{Look, button, cell, depths, field, item, key_item, select, since_shown, soft},
 };
-use crate::store::{Flow, Store};
+use crate::{
+    replace::LEFT_SCOPE,
+    scope::Scope,
+    store::{Flow, Store},
+};
 
 const ROW: f32 = 28.0;
-const KINDS: [&str; 5] = ["http", "https", "tcp", "tls", "udp"];
+const KINDS: [&str; 6] = ["http", "https", "ws", "tcp", "tls", "udp"];
 const RESULTS: [(u16, &str); 5] =
     [(2, "Success (2xx)"), (3, "Redirect (3xx)"), (4, "Refused (4xx)"), (5, "Server error (5xx)"), (0, "No answer")];
 
@@ -53,12 +58,14 @@ struct Query {
     kind: Option<&'static str>,
     result: Option<u16>,
     sort: (Column, bool),
+    /// Set when what is outside it is hidden.
+    scope: Option<Scope>,
 }
 
 pub struct Table {
     query: Query,
     built: Option<Query>,
-    /// Places in the store's list, which only ever grows.
+    /// Places in the store's list, which only grows until it is cleared.
     rows: Vec<usize>,
     /// Scroll position and height as last drawn.
     view: (f32, f32),
@@ -71,15 +78,20 @@ pub struct Table {
 impl Default for Table {
     fn default() -> Table {
         let sort = (Column::Id, true);
-        let query = Query { version: 0, search: String::new(), kind: None, result: None, sort };
+        let query = Query { version: 0, search: String::new(), kind: None, result: None, sort, scope: None };
         Table { query, built: None, rows: Vec::new(), view: (0.0, 0.0), scroll_to: None, fresh: Vec::new(), newest: 0 }
     }
 }
 
 pub enum Picked {
     Open(u64),
-    Resend(u64),
+    To(Tool, u64),
+    Curl(u64),
     Copy(String),
+    /// Add this line to the scope.
+    Scope(String),
+    /// Show also what is not in scope.
+    Everything,
 }
 
 /// In local time, for people: 3:07:42 PM.
@@ -97,7 +109,8 @@ pub fn day_and_clock(ms: u64) -> String {
 
 fn local(ms: u64) -> Option<OffsetDateTime> {
     let t = OffsetDateTime::from_unix_timestamp((ms / 1000).try_into().ok()?).ok().filter(|_| ms > 0)?;
-    Some(t.to_offset(UtcOffset::local_offset_at(t).unwrap_or(UtcOffset::UTC)))
+    // In UTC when the local time would be past the year 9999.
+    Some(t.checked_to_offset(UtcOffset::local_offset_at(t).unwrap_or(UtcOffset::UTC)).unwrap_or(t))
 }
 
 pub fn thousands(n: usize) -> String {
@@ -160,14 +173,17 @@ impl Table {
         let mut text = String::new();
         self.rows.clear();
         self.rows.extend(flows.iter().enumerate().filter_map(|(i, f)| {
-            let fits = q.kind.is_none_or(|k| f.kind == k)
-                && q.result.is_none_or(|r| f.is_http() && f.status / 100 == r)
-                && (search.is_empty() || {
-                    text.clear();
-                    let _ = write!(text, "{} {} {} {} {}", f.id, f.status, f.method, f.url(), f.note);
-                    text.make_ascii_lowercase();
-                    text.contains(&search)
-                });
+            // One that a rule took out of scope was asked for inside it.
+            let fits =
+                q.scope.as_ref().is_none_or(|s| s.allows(f) || f.note.contains(LEFT_SCOPE) && s.allows_server(f))
+                    && q.kind.is_none_or(|k| f.kind == k || k == "ws" && f.is_websocket())
+                    && q.result.is_none_or(|r| f.is_http() && f.status / 100 == r)
+                    && (search.is_empty() || {
+                        text.clear();
+                        let _ = write!(text, "{} {} {} {} {}", f.id, f.status, f.method, f.url(), f.note);
+                        text.make_ascii_lowercase();
+                        text.contains(&search)
+                    });
             fits.then_some(i)
         }));
         let rows = &mut self.rows;
@@ -188,7 +204,12 @@ impl Table {
         self.built = Some(self.query.clone());
     }
 
-    pub fn is_filtered(&self) -> bool {
+    /// Whether flows may be left out of the list.
+    pub fn is_partial(&self) -> bool {
+        self.is_filtered() || self.query.scope.is_some()
+    }
+
+    fn is_filtered(&self) -> bool {
         !self.query.search.is_empty() || self.query.kind.is_some() || self.query.result.is_some()
     }
 
@@ -224,6 +245,10 @@ impl Table {
             return None;
         }
         let flows = store.flows();
+        // Cleared since the rows were made.
+        if self.rows.iter().any(|&i| i >= flows.len()) {
+            return None;
+        }
         let last = self.rows.len() as isize - 1;
         let now = selected.and_then(|id| self.rows.iter().position(|&i| flows[i].id == id));
         let to = match now {
@@ -257,7 +282,8 @@ impl Table {
                     *chosen = None;
                 }
                 for k in KINDS {
-                    if item(ui, *chosen == Some(k), kind_icon(k), &k.to_uppercase()).clicked() {
+                    let name = if k == "ws" { "WebSocket" } else { &k.to_uppercase() };
+                    if item(ui, *chosen == Some(k), kind_icon(k), name).clicked() {
                         *chosen = Some(k);
                     }
                 }
@@ -282,8 +308,9 @@ impl Table {
         });
     }
 
-    pub fn show(&mut self, ui: &mut Ui, store: &Store, selected: Option<u64>) -> Option<Picked> {
+    pub fn show(&mut self, ui: &mut Ui, store: &Store, scope: &Scope, selected: Option<u64>) -> Option<Picked> {
         self.filters(ui);
+        self.query.scope = (scope.hide && scope.len() > 0).then(|| scope.clone());
         self.query.version = store.version();
         let flows = store.flows();
         self.build(&flows);
@@ -293,8 +320,7 @@ impl Table {
         if self.rows.is_empty() {
             let any = !flows.is_empty();
             drop(flows);
-            self.nothing(ui, any);
-            return None;
+            return self.nothing(ui, any);
         }
 
         let mut picked = None;
@@ -407,7 +433,12 @@ impl Table {
                     cut |= cell(ui, place, &method, mono.clone(), fade(method_color(ui, &flow.method)));
                 }
                 Column::Kind => {
-                    let text = format!("{}  {}", kind_icon(&flow.kind), flow.kind.to_uppercase());
+                    let kind = match (flow.is_websocket(), flow.kind.as_str()) {
+                        (true, "https") => "WSS",
+                        (true, _) => "WS",
+                        (_, kind) => &kind.to_uppercase(),
+                    };
+                    let text = format!("{}  {kind}", kind_icon(&flow.kind));
                     cell(ui, place, &text, words.clone(), fade(c.soft));
                 }
                 Column::Host => {
@@ -450,14 +481,40 @@ impl Table {
 
         let mut picked = response.clicked().then_some(Picked::Open(flow.id));
         response.context_menu(|ui| {
-            ui.set_width(200.0);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            if item(ui, false, icon::COPY, "Copy address").clicked() {
-                picked = Some(Picked::Copy(flow.url()));
-                ui.close();
+            ui.set_width(216.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let mut chosen = None;
+            if flow.is_http() {
+                if key_item(ui, icon::RESEND, "Send to Repeater", "Ctrl+R").clicked() {
+                    chosen = Some(Picked::To(Tool::Repeater, flow.id));
+                }
+                if key_item(ui, icon::START, "Send to Intruder", "Ctrl+I").clicked() {
+                    chosen = Some(Picked::To(Tool::Intruder, flow.id));
+                }
             }
-            if flow.is_http() && item(ui, false, icon::RESEND, "Edit and resend").clicked() {
-                picked = Some(Picked::Resend(flow.id));
+            if item(ui, false, icon::UDP, "Send to Comparer").clicked() {
+                chosen = Some(Picked::To(Tool::Comparer, flow.id));
+            }
+            if item(ui, false, icon::HEX, "Send to Decoder").clicked() {
+                chosen = Some(Picked::To(Tool::Decoder, flow.id));
+            }
+            ui.separator();
+            let host = if flow.host.contains(':') { format!("[{}]", flow.host) } else { flow.host.clone() };
+            if item(ui, false, icon::SCOPE, "Add host to scope").clicked() {
+                chosen = Some(Picked::Scope(host.clone()));
+            }
+            if item(ui, false, icon::CLOSE, "Leave host out").clicked() {
+                chosen = Some(Picked::Scope(format!("!{host}")));
+            }
+            ui.separator();
+            if item(ui, false, icon::COPY, "Copy address").clicked() {
+                chosen = Some(Picked::Copy(flow.url()));
+            }
+            if flow.is_http() && item(ui, false, icon::COPY, "Copy as curl (bash)").clicked() {
+                chosen = Some(Picked::Curl(flow.id));
+            }
+            if chosen.is_some() {
+                picked = chosen;
                 ui.close();
             }
         });
@@ -474,7 +531,10 @@ impl Table {
         picked
     }
 
-    fn nothing(&mut self, ui: &mut Ui, filtered: bool) {
+    fn nothing(&mut self, ui: &mut Ui, filtered: bool) -> Option<Picked> {
+        let mut picked = None;
+        // Only the scope hides them.
+        let scoped = filtered && !self.is_filtered() && self.query.scope.is_some();
         let rect = ui.available_rect_before_wrap();
         let t = since_shown(ui.ctx(), Id::new("no flows"), 0.24);
         depths(ui, rect);
@@ -483,7 +543,14 @@ impl Table {
             ui.vertical_centered(|ui| {
                 ui.add_space((rect.height() * 0.3).min(150.0));
                 let c = colors(ui);
-                if filtered {
+                if scoped {
+                    ui.label(RichText::new(icon::SCOPE).size(26.0).color(c.soft));
+                    ui.label(RichText::new("Nothing in scope yet").family(bold()).size(16.0));
+                    soft(ui, "Traffic to other addresses is hidden.");
+                    if button(ui, Look::Plain, "", "Show everything").clicked() {
+                        picked = Some(Picked::Everything);
+                    }
+                } else if filtered {
                     ui.label(RichText::new(icon::SEARCH).size(26.0).color(c.soft));
                     ui.label(RichText::new("No flow matches").family(bold()).size(16.0));
                     soft(ui, "Try fewer letters, or show everything again.");
@@ -491,12 +558,13 @@ impl Table {
                         self.clear_filters();
                     }
                 } else {
-                    ui.label(RichText::new(icon::WIRESHARK).size(26.0).color(c.accent));
+                    ui.label(RichText::new(icon::WAVES).size(26.0).color(c.accent));
                     ui.label(RichText::new("Quiet waters").family(bold()).size(16.0));
                     soft(ui, "Traffic appears here as soon as an app sends some.");
                 }
             });
         });
+        picked
     }
 }
 
@@ -529,6 +597,12 @@ fn columns(width: f32, last: u64) -> Vec<(Column, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cookie may run out in the year 9999.
+    #[test]
+    fn a_date_at_the_end_of_time_is_shown() {
+        assert!(day_and_clock(253_402_300_799_000).contains("9999"));
+    }
 
     #[test]
     fn rows_are_found_and_sorted_quickly_and_correctly() {

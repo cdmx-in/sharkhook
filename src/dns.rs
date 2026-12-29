@@ -25,7 +25,7 @@ use crate::{
 const A: u16 = 1;
 const AAAA: u16 = 28;
 /// How long the upstream resolver may take.
-const PATIENCE: Duration = Duration::from_secs(3);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(3);
 
 #[derive(Default, Clone)]
 pub struct Names {

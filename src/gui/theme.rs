@@ -51,10 +51,13 @@ pub mod icon {
     pub const START: &str = "\u{e3d0}";
     pub const TREE: &str = "\u{e67c}";
     pub const RESEND: &str = "\u{e3f6}";
-    pub const WIRESHARK: &str = "\u{e6de}";
+    pub const REPLACE: &str = RESEND;
+    pub const WAVES: &str = "\u{e6de}";
     pub const HEX: &str = "\u{ee60}";
     pub const KEYBOARD: &str = "\u{e2d8}";
     pub const FILTER: &str = "\u{e268}";
+    pub const COOKIE: &str = "\u{e6ca}";
+    pub const SCOPE: &str = "\u{e1d6}";
 }
 
 pub struct Colors {

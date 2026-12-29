@@ -15,6 +15,7 @@
   <a href="#-get-it">Get it</a> ·
   <a href="#-start">Start</a> ·
   <a href="#-what-it-does">What it does</a> ·
+  <a href="docs/intruder.md">Intruder and AI assistants</a> ·
   <a href="#-recipes">Recipes</a> ·
   <a href="#-command-line">Command line</a> ·
   <a href="#-limits">Limits</a>
@@ -37,6 +38,7 @@ and Windows, with a window and a command line.
 | | Feature | What you get |
 |:-:|---|---|
 | <img src="docs/art/web.svg" width="20" height="20" alt="" align="top"> | **HTTP and HTTPS proxy** | On `127.0.0.1:8080`. Requests and responses are kept byte for byte. |
+| <img src="docs/art/web.svg" width="20" height="20" alt="" align="top"> | **WebSocket** | The messages of both sides in one list while the connection is open, with time, type and size. Compressed ones are readable, and each can be copied whole, as text or hex. |
 | <img src="docs/art/socks.svg" width="20" height="20" alt="" align="top"> | **SOCKS5** | On the same port, for TCP and UDP to any number of servers. |
 | <img src="docs/art/android.svg" width="20" height="20" alt="" align="top"> | **Android devices** | Connected over ADB: one command or button points them here and puts them back afterwards. |
 | <img src="docs/art/forward.svg" width="20" height="20" alt="" align="top"> | **TCP, TLS and UDP forwarders** | For apps without proxy settings. TLS is decrypted in the middle. |
@@ -44,7 +46,11 @@ and Windows, with a window and a command line.
 | <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Decoders** | A field tree and a hex view: HTTP, WebSocket (including compressed messages), HTTP/2 frames and headers, gRPC, Protocol Buffers without a schema, DNS, TLS handshakes, ADB (Android Debug Bridge) with its shell and file streams, JSON, form data, gzip, deflate, Brotli and Zstandard. |
 | <img src="docs/art/hold.svg" width="20" height="20" alt="" align="top"> | **Hold** | Stop a request, edit it, then forward or drop it. On TCP, TLS and UDP flows, hold and edit binary messages in either direction, as hex or as Protocol Buffers fields. |
 | <img src="docs/art/resend.svg" width="20" height="20" alt="" align="top"> | **Resend** | Send a recorded request again, with changes. |
-| <img src="docs/art/export.svg" width="20" height="20" alt="" align="top"> | **Export to `.pcap`** | Use Wireshark's decoders on the decrypted traffic. |
+| <img src="docs/art/resend.svg" width="20" height="20" alt="" align="top"> | **Repeater** | Change a request, send it, read the answer, as often as you like. Redirects are followed, the app's session cookies are added so that requests are logged in, and each tab keeps its history. |
+| <img src="docs/art/forward.svg" width="20" height="20" alt="" align="top"> | **Intruder** | Send one request many times with payloads in marked places, and sort the answers to find the odd one. [How](docs/intruder.md) |
+| <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Decoder and Comparer** | Encode, decode and hash in steps; see two messages line by line. |
+| <img src="docs/art/cli.svg" width="20" height="20" alt="" align="top"> | **For AI assistants** | `sharkhook mcp` lets an assistant read the flows and send requests, to the hosts you allow. [How](docs/intruder.md#ai-assistants-mcp) |
+| <img src="docs/art/export.svg" width="20" height="20" alt="" align="top"> | **Export to `.pcap`** | Open the decrypted traffic in other packet tools. |
 
 ## <img src="docs/art/get.svg" width="24" height="24" alt="" align="top"> Get it
 
@@ -77,6 +83,12 @@ For another app, set its HTTP and HTTPS proxy to `127.0.0.1:8080` and make it tr
 `sharkhook ca` (also at `http://127.0.0.1:8080/ca.pem`). With the `curl.exe` that comes with Windows, also pass
 `--ssl-no-revoke`: it looks for a revocation list, which SharkHook's certificates do not have.
 
+The certificate button in the window saves a copy to your Downloads folder, as `sharkhook-ca-ID.crt`, to install on a
+phone or another computer. **New certificate** there makes a new authority, as often as you like, and `ID` tells them
+apart. Whatever trusted the old one must then be given the new one (remove the old one there): close every window of the
+test browser before you open it again, stop and start an Android capture to send it, and restart any other SharkHook
+that is running.
+
 <a name="test-browser"></a>
 <details>
 <summary><img src="docs/art/browser.svg" width="20" height="20" alt="" align="top">&nbsp; <b>The test browser</b>: what happens when you have none, and the warning bar it shows</summary>
@@ -93,18 +105,49 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 
 ## <img src="docs/art/window.svg" width="24" height="24" alt="" align="top"> The window
 
+- The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder** and **Comparer**. Right-click a
+  flow to send it to one, or to copy it as a `curl` command.
+- The **Proxy** switch turns recording off and on. Off, traffic passes straight through: nothing is decrypted,
+  recorded or held, and the test browser keeps working. A connection that was being decrypted, or is a WebSocket, is
+  closed, and the app's next one passes untouched.
+- **Scope** takes the addresses you care about, one a line: `api.example.com`, `*.example.com`,
+  `https://example.com/shop/`, and `!` in front to leave one out. Only those are listed and held, and, if you say so,
+  recorded. Right-click a flow to add or leave out its host.
+- The bin beside it deletes what was recorded, or sets SharkHook to keep nothing after closing.
+- **Replace** rewrites requests on their way to the server: the method, the path and query, any header (leave the
+  match empty to add one, replace a line with nothing to remove it) or the body, as plain text or a regular
+  expression, each rule with its own switch. Only while the proxy is on and only for what is in scope. A held request
+  shows the result and the flow is marked `rewritten`. `Content-Length` is counted again; bodies over 8 MB, or
+  compressed with anything but gzip and deflate, are left as they are. The request that opens a WebSocket is
+  rewritten like any other; the messages after it are not. A new rule is off, and typing in one switches it off.
+  While a Body rule is on, an upload waits until it has all arrived (up to 8 MB), so one sent slowly in chunks
+  reaches the server later. Rules that take more than a few seconds are given up and the request goes as it was.
+- Requests and responses are text you can select across lines; the button above each copies all of it.
+- A WebSocket is marked **WS** or **WSS** and opens as a list of messages. Click one to read it, and again to close it.
+  **Handshake** shows the request and the answer that opened the connection.
+- **Cookies**, at the top right, lists the session cookies seen through the proxy. Repeater and Intruder add them to the
+  requests they belong to. They are kept in memory only, and those that last as long as the browser go when the test
+  browser closes.
 - **Hold requests** makes each request wait for you, all of them or only addresses with a certain text. What waits is
   orange, and nothing else is.
-- **Listeners**, at the bottom, are the addresses apps connect to. **Add a listener** covers everything in the
-  sections below: TCP, TLS, UDP, transparent and DNS.
+- **Listeners**, at the bottom, are the addresses apps connect to. **Add a listener** covers another proxy and
+  everything in the sections below: TCP, TLS, UDP, transparent and DNS.
+- To move a listener, click its address, there or in the chip beside the **Proxy** switch, and choose **Change address
+  or port**: this machine only, all interfaces or one address. If the new place cannot be used, it stays where it was.
+  The square button removes it. Beyond this machine, others on your network can use it.
+- The window starts with the listeners you left it with (kept in `~/.sharkhook/listeners`). If the proxy's port is in
+  use by then, it says so and takes a free one for now. One that cannot start is listed as not started, and tried again
+  each time, until you remove it. With `--listen`, `--tcp` and the like on the command line, it starts those instead and
+  leaves the kept ones alone.
 - The sun or moon at the top right switches between dark, light and the colours of your system.
 - In a small window the list and the details take turns, and the buttons move into a menu.
 
 | Key | What it does |
 | --- | --- |
 | Up, Down, Page Up, Page Down, Home, End | Move through the flows |
-| Ctrl+F | Search |
-| Ctrl+Enter | Forward what is held, or send an edited request |
+| Ctrl+R, Ctrl+I | Send the chosen flow to Repeater or Intruder |
+| Ctrl+F | Search the flows |
+| Ctrl+Enter | Forward what is held, or send from Repeater |
 | Esc | Close a dialog, go back, or clear the search |
 | Ctrl+Plus, Ctrl+Minus | Make everything larger or smaller |
 | F1 | Show the keys |
@@ -150,7 +193,8 @@ sharkhook run --tcp 9000=db.internal:5432 --udp 5300=10.0.0.1:53 --tls 8443=brok
 <summary><img src="docs/art/android.svg" width="20" height="20" alt="" align="top">&nbsp; <b>Android</b>: capture a phone or tablet over USB</summary>
 <br>
 
-Turn on USB debugging on the device, connect it, then press **Android** in the window or run:
+Turn on USB debugging on the device and connect it. In the window, press **Android** and then **Capture** beside the
+device. Or run:
 
 ```sh
 sharkhook android                 # --serial SERIAL when several devices are connected
@@ -160,7 +204,7 @@ This needs `adb` from Android's platform-tools (on `PATH`, in `ANDROID_HOME`, or
 a port with `adb reverse`, sets the device's HTTP proxy, copies the certificate to its Download folder as
 `sharkhook-ca.crt`, and prints how to install it.
 
-**Stop SharkHook before you unplug the device.** Ctrl-C, closing the window, stopping the proxy or **Undo** put back
+**Stop SharkHook before you unplug the device.** Ctrl-C, closing the window, stopping the proxy or **Stop** put back
 the proxy the device had. Until then a device without SharkHook has no internet. After a crash or an unplugged cable,
 connect it again and run `sharkhook android --off`. A device whose proxy could not be put back exactly (a proxy
 script, or exceptions set by an administrator) is refused and left unchanged.
@@ -290,8 +334,8 @@ on, messages in that direction wait in the window. The other direction goes on.
 - The flow keeps what was sent, not what arrived, and its line says `edited` or `messages dropped`. A flow marked
   `not all held` had data that was passed on without waiting (see Limits).
 
-Switching off, or stopping the listener, forwards what waits, unchanged. When a connection breaks, its held messages
-go away.
+Switching off, stopping the listener, or moving a UDP one, forwards what waits, unchanged. When a connection breaks,
+its held messages go away.
 
 </details>
 
@@ -305,15 +349,18 @@ sharkhook run                 Record without a window
 sharkhook list [TEXT]         List the flows
 sharkhook show ID             Decode one flow
 sharkhook resend ID           Send a request again (--file sends your own bytes)
-sharkhook pcap FILE [ID...]   Save flows for Wireshark
+sharkhook pcap FILE [ID...]   Save flows as a packet capture
+sharkhook intrude ID ...      Send a request many times with payloads (docs/intruder.md)
+sharkhook mcp                 Let an AI assistant use SharkHook
 sharkhook --help              Everything else
 ```
 
 ## <img src="docs/art/data.svg" width="24" height="24" alt="" align="top"> Your data
 
 > [!IMPORTANT]
-> Flows are stored in `~/.sharkhook/project` (change with `--project`). They hold passwords, cookies and tokens, as
-> do `.pcap` exports. The certificate authority is made on your machine; keep `~/.sharkhook/ca.key` private, and
+> Flows are stored in `~/.sharkhook/project` (change with `--project`) until you delete them, or only while the window
+> is open if you choose so under the bin button. They hold passwords, cookies and tokens, as do `.pcap` exports. An AI assistant connected with `sharkhook mcp` can read them, and what it reads goes to the
+> company that runs its model. The certificate authority is made on your machine; keep `~/.sharkhook/ca.key` private, and
 > remove the certificate from your trust store when you are done with it.
 >
 > On Linux only you can read these files. On Windows they have the rights of their folder, so keep `--project` inside your
@@ -343,7 +390,8 @@ sharkhook --help              Everything else
 - On Windows, when a server refuses an upload and drops the connection without reading it, Windows throws the server's
   answer away, and SharkHook shows 502.
 - Each flow keeps the first 16 MiB, and a project 10 GiB; traffic past that is forwarded but not recorded. Start a new
-  one with `--project`.
+  one with `--project`. That goes for a long WebSocket too. Its list has at most 200,000 messages, and compressed ones
+  are expanded up to 64 MiB in all.
 - At most 100 requests are held at a time, and requests over 256 KiB can be held but not edited.
 - When the proxy listens beyond this machine, clients elsewhere can use it, but not to reach services on this machine.
 - The test browser does not start as root. On Ubuntu 23.10 and newer the downloaded browser may be refused its

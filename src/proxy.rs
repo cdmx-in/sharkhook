@@ -5,7 +5,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -14,7 +14,7 @@ use tokio::{
         WriteHalf,
     },
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::AbortHandle,
     time::timeout,
 };
@@ -30,8 +30,11 @@ use tokio_rustls::{
 
 use crate::{
     ca::Ca,
+    cookies::{self, Jar},
     dns::Names,
     intercept::{EDITED, Framing, Gate, Queue, RULES, Rules, Switch, pipe, rules_here},
+    replace::{self, Replace},
+    scope::Scope,
     store::{Flow, Rec, Store, changed, warn},
     transparent::{self, canonical},
     wire::{Body, Head, bad, framing, read_head, relay},
@@ -75,6 +78,7 @@ pub struct Target {
     pub ip: Option<IpAddr>,
 }
 
+#[derive(Clone)]
 pub enum Mode {
     Http,
     Tcp(Target),
@@ -87,6 +91,28 @@ pub enum Mode {
     Dns {
         udp: bool,
     },
+}
+
+impl Mode {
+    /// The command line option that starts it again on `at`. The TCP half of a DNS listener has none: `--dns`
+    /// starts both.
+    pub fn option(&self, at: impl std::fmt::Display) -> Option<String> {
+        let to = |t: &Target| match t.host.as_str() {
+            "" => format!("*:{}", t.port),
+            host if host.contains(':') => format!("[{host}]:{}", t.port),
+            host => format!("{host}:{}", t.port),
+        };
+        Some(match self {
+            Mode::Http => format!("--listen {at}"),
+            Mode::Tcp(t) => format!("--tcp {at}={}", to(t)),
+            Mode::Tls(t) => format!("--tls {at}={}", to(t)),
+            Mode::Udp(t) => format!("--udp {at}={}", to(t)),
+            Mode::Transparent(t) if t.port == 0 => format!("--transparent {at}"),
+            Mode::Transparent(t) => format!("--transparent {at}={}", to(t)),
+            Mode::Dns { udp: true } => format!("--dns {at}"),
+            Mode::Dns { udp: false } => return None,
+        })
+    }
 }
 
 /// Where datagrams go: all to one place, or where each says, from one SOCKS client.
@@ -121,6 +147,7 @@ pub struct Listening {
     pub udp: bool,
     /// Which messages to hold on its TCP, TLS and UDP flows.
     pub rules: Switch,
+    pub mode: Mode,
     task: AbortHandle,
 }
 
@@ -140,6 +167,12 @@ pub struct Proxy {
     pub store: Store,
     pub ca: Ca,
     pub intercept: Mutex<Intercept>,
+    /// The addresses that are listed, held and recorded.
+    pub scope: Mutex<Scope>,
+    /// The match and replace rules for requests on their way to servers.
+    pub replace: Mutex<Replace>,
+    /// The cookies of the apps that go through here, for the requests sent from here.
+    pub jar: Mutex<Jar>,
     /// Messages held on TCP, TLS and UDP flows.
     pub messages: Queue,
     pub listening: Mutex<Vec<Listening>>,
@@ -282,11 +315,13 @@ pub fn looks_http(start: &[u8]) -> bool {
         || line.windows(7).any(|w| w == b" HTTP/1")
 }
 
-/// Turns a proxy-style request (`GET http://host/path`) into what the server expects.
+/// Turns a proxy-style request (`GET http://host/path`, or `ws://` from some WebSocket clients) into what the server expects.
 /// Only the request line changes, and headers meant for the proxy are removed.
 fn to_origin(head: &Head) -> Option<(Target, Head, String)> {
     let url = head.target();
-    let rest = url.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| &url[7..])?;
+    let after =
+        |scheme: &str| url.get(..scheme.len()).filter(|p| p.eq_ignore_ascii_case(scheme)).map(|p| &url[p.len()..]);
+    let rest = after("http://").or_else(|| after("ws://"))?;
     let cut = rest.find(['/', '?']).unwrap_or(rest.len());
     let (host, port) = authority(&rest[..cut], 80).ok()?;
     let path = match &rest[cut..] {
@@ -324,6 +359,7 @@ async fn response<R, W>(
     flow: &mut Flow,
     rec: &Rec,
     to_the_end: bool,
+    heard: &(dyn Fn(&Flow, &Head) + Sync),
 ) -> io::Result<bool>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -339,6 +375,13 @@ where
             continue;
         }
         flow.status = status;
+        if status == 101 {
+            let to: String = head.values("upgrade").join(" ").chars().take(40).collect();
+            let websocket = to.eq_ignore_ascii_case("websocket");
+            flow.add_note(&if websocket { "WebSocket".into() } else { format!("upgraded to {to}") });
+        }
+        // Before the answer has all arrived: a request sent right after it needs its cookies.
+        heard(flow, &head);
         let (body, odd) = framing(&head, Some(&flow.method));
         // An upgraded connection (WebSocket) is passed through as it comes.
         let raw = status == 101 || to_the_end;
@@ -364,6 +407,9 @@ impl Proxy {
             tls_config.dangerous().set_certificate_verifier(Arc::new(AcceptAny(algorithms)));
         }
         Proxy {
+            scope: Mutex::new(Scope::load(&store.dir)),
+            replace: Mutex::new(Replace::load(&store.dir)),
+            jar: Mutex::default(),
             store,
             ca,
             intercept: Mutex::default(),
@@ -378,6 +424,102 @@ impl Proxy {
     /// Binds now, so errors reach the caller, then serves in the background.
     /// Must be called inside the tokio runtime.
     pub fn listen(self: &Arc<Self>, addr: &str, mode: Mode) -> io::Result<SocketAddr> {
+        let addr = addr.to_socket_addrs()?.next().ok_or_else(|| bad("cannot resolve listen address"))?;
+        let listening = self.open(addr, mode, Switch::default())?;
+        let local = listening.addr;
+        self.listening.lock().unwrap().push(listening);
+        Ok(local)
+    }
+
+    /// Moves the listener on `from` (for DNS, both of them) to `to`. When `to` cannot be used, it stays where it
+    /// was. Connections that are open go on. Must be called inside the tokio runtime, but not from one of its tasks.
+    pub fn rebind(self: &Arc<Self>, from: SocketAddr, udp: bool, to: SocketAddr) -> io::Result<SocketAddr> {
+        let (dns, moved) = {
+            let all = self.listening.lock().unwrap();
+            let this = all.iter().find(|l| l.addr == from && l.udp == udp);
+            let dns = this.ok_or_else(|| bad("that listener has stopped"))?.kind == "DNS";
+            let mine = all.iter().filter(|l| l.addr == from && (l.udp == udp || dns && l.kind == "DNS"));
+            // A UDP listener's sessions end with it: the new one takes its settings and gets switches of its own,
+            // so that what the old ones hold can be sent on.
+            let rules = |l: &Listening| match l.udp {
+                true => Arc::new(watch::Sender::new(*l.rules.borrow())),
+                false => l.rules.clone(),
+            };
+            (dns, mine.map(|l| (l.mode.clone(), rules(l))).collect::<Vec<_>>())
+        };
+        if to == from {
+            return Ok(from);
+        }
+        let open = |mut at: SocketAddr| {
+            let mut new: Vec<Listening> = Vec::new();
+            for (mode, rules) in &moved {
+                match self.open(at, mode.clone(), rules.clone()) {
+                    // The other half of a DNS listener takes the same port, also when any free one was asked for.
+                    Ok(l) => {
+                        at = l.addr;
+                        new.push(l);
+                    }
+                    Err(e) => {
+                        new.iter().for_each(|l| l.task.abort());
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(new)
+        };
+        // A port that was just let go can take a moment to be free. A DNS query that is still being asked keeps it
+        // for as long as that takes.
+        let wait = if udp || dns { crate::dns::PATIENCE + Duration::from_secs(1) } else { Duration::from_millis(500) };
+        let soon = |at| {
+            let end = Instant::now() + wait;
+            loop {
+                match open(at) {
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < end => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    done => return done,
+                }
+            }
+        };
+        // Takes the old ones off the list, and says where they were.
+        let close = || {
+            let mut all = self.listening.lock().unwrap();
+            let mine = |l: &Listening| l.addr == from && (l.udp == udp || dns && l.kind == "DNS");
+            let place = all.iter().position(mine).unwrap_or(all.len());
+            all.retain(|l| {
+                let this = mine(l);
+                if this {
+                    if l.udp {
+                        // As in `stop`. A datagram that is held keeps the socket until it is sent.
+                        l.rules.send_replace(Rules::default());
+                    }
+                    l.task.abort();
+                }
+                !this
+            });
+            place
+        };
+        let (place, new, moved_to) = match open(to) {
+            Ok(new) => (close(), new, Ok(())),
+            // It may be the old one that holds the port: then it has to let go first.
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && to.port() == from.port() => {
+                let place = close();
+                match soon(to) {
+                    Ok(new) => (place, new, Ok(())),
+                    Err(e) => (place, soon(from)?, Err(e)),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let now = new.first().map_or(from, |l| l.addr);
+        let mut all = self.listening.lock().unwrap();
+        let place = place.min(all.len());
+        all.splice(place..place, new);
+        moved_to.map(|()| now)
+    }
+
+    /// Binds and starts serving, without listing it.
+    fn open(self: &Arc<Self>, addr: SocketAddr, mode: Mode, rules: Switch) -> io::Result<Listening> {
         let udp = matches!(mode, Mode::Udp(_) | Mode::Dns { udp: true });
         let (kind, target) = match &mode {
             Mode::Http => ("HTTP", None),
@@ -388,7 +530,7 @@ impl Proxy {
             Mode::Dns { .. } => ("DNS", None),
         };
         let target = target.map(|t| format!("{}:{}", t.host, t.port)).unwrap_or_default();
-        let addr = addr.to_socket_addrs()?.next().ok_or_else(|| bad("cannot resolve listen address"))?;
+        let kept = mode.clone();
         let explain = |e: io::Error| {
             let text = match e.kind() {
                 io::ErrorKind::AddrInUse => {
@@ -403,7 +545,6 @@ impl Proxy {
             io::Error::new(e.kind(), text)
         };
         let me = self.clone();
-        let rules = Switch::default();
         let (local, task) = if udp {
             let socket = std::net::UdpSocket::bind(addr).map_err(explain)?;
             socket.set_nonblocking(true)?;
@@ -423,8 +564,7 @@ impl Proxy {
             (listener.local_addr()?, tokio::spawn(me.accept(listener, Arc::new(mode), rules.clone())))
         };
         let task = task.abort_handle();
-        self.listening.lock().unwrap().push(Listening { addr: local, kind, target, udp, rules, task });
-        Ok(local)
+        Ok(Listening { addr: local, kind, target, udp, rules, mode: kept, task })
     }
 
     /// Address of the first HTTP proxy listener.
@@ -479,7 +619,7 @@ impl Proxy {
     }
 
     /// Connects, including the TLS handshake, within 10 seconds.
-    async fn connect(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<Connected> {
+    pub(crate) async fn connect(&self, t: &Target, alpn: Vec<Vec<u8>>) -> io::Result<Connected> {
         timeout(Duration::from_secs(10), self.dial(t, alpn))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection timed out"))?
@@ -529,8 +669,13 @@ impl Proxy {
     }
 
     pub fn stream_flow(&self, kind: &str, t: &Target, note: String) -> io::Result<(Flow, Rec, Rec)> {
-        let (id, up, down) = self.store.new_flow()?;
-        let flow = Flow { id, kind: kind.into(), host: t.host.clone(), port: t.port, note, ..Flow::default() };
+        let mut flow = Flow { kind: kind.into(), host: t.host.clone(), port: t.port, note, ..Flow::default() };
+        // What is held is shown, so it is kept, whatever the scope says.
+        let held = rules_here();
+        let held = held.borrow().from_client || held.borrow().from_server;
+        let keep = held || self.scope.lock().unwrap().records(&flow);
+        let (id, up, down) = self.store.new_flow_if(keep)?;
+        flow.id = id;
         Ok((flow, up, down))
     }
 
@@ -597,12 +742,35 @@ impl Proxy {
     /// Decrypts a TLS client. HTTP/1.1 is read as HTTP when `http` is set; anything else
     /// (HTTP/2, gRPC, other protocols) is passed through and recorded as a stream.
     async fn tls(&self, client: BufReader<TcpStream>, t: Target, http: bool) -> io::Result<()> {
+        // Off, perhaps since the client connected: not one handshake of ours.
+        if !self.store.is_recording() {
+            return self.pass(client, &Target { tls: false, ..t }, &[]).await;
+        }
         let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), client).await?;
         self.handshake(start, t, http).await
     }
 
     /// The rest of `tls`, once the client's first message is in.
     pub async fn handshake(
+        &self,
+        start: StartHandshake<BufReader<TcpStream>>,
+        t: Target,
+        http: bool,
+    ) -> io::Result<()> {
+        // What was decrypted cannot be handed on as it came. Switched off, such a connection ends, after a moment for
+        // what was held to be sent on; the app's next one passes untouched.
+        let mut on = self.store.recording.subscribe();
+        let off = async {
+            let _ = on.wait_for(|on| !*on).await;
+            tokio::time::sleep(LINGER).await;
+        };
+        tokio::select! {
+            done = self.decrypted(start, t, http) => done,
+            () = off => Ok(()),
+        }
+    }
+
+    async fn decrypted(
         &self,
         start: StartHandshake<BufReader<TcpStream>>,
         mut t: Target,
@@ -730,8 +898,23 @@ impl Proxy {
         }
     }
 
+    /// The proxy is off: bytes go both ways untouched, until it is switched on. The client then connects again, and
+    /// is looked at. `read` is what was already taken from the client.
+    pub async fn pass(&self, mut client: BufReader<TcpStream>, t: &Target, read: &[u8]) -> io::Result<()> {
+        let (mut server, _) = self.connect(t, Vec::new()).await?;
+        server.write_all(read).await?;
+        let mut on = self.store.recording.subscribe();
+        tokio::select! {
+            done = tokio::io::copy_bidirectional(&mut client, &mut server) => done.map(drop),
+            _ = on.wait_for(|on| *on) => Ok(()),
+        }
+    }
+
     /// After CONNECT or SOCKS: the client's first byte tells TLS, HTTP and other protocols apart.
     async fn tunnel(&self, mut client: BufReader<TcpStream>, t: Target) -> io::Result<()> {
+        if !self.store.is_recording() {
+            return self.pass(client, &t, &[]).await;
+        }
         if let Some(server) = self.server_first(&mut client, &t).await {
             return self.join(Box::new(client), server, t, "tcp").await;
         }
@@ -781,7 +964,7 @@ impl Proxy {
 
     async fn own_page(&self, w: &mut Writer, head: &Head) -> io::Result<()> {
         match head.target().as_str() {
-            "/ca.pem" => reply(w, "200 OK", "application/x-x509-ca-cert", &self.ca.pem).await,
+            "/ca.pem" => reply(w, "200 OK", "application/x-x509-ca-cert", &self.ca.pem()).await,
             t if t.starts_with('/') => {
                 let text = "SharkHook is running. Use this address as your HTTP, HTTPS or SOCKS5 proxy.\n\
                             CA certificate: /ca.pem\n";
@@ -796,6 +979,10 @@ impl Proxy {
         let (tx, rx) = oneshot::channel();
         {
             let mut i = self.intercept.lock().unwrap();
+            // The body may have been long in coming: holding, or the whole proxy, may be off by now.
+            if !i.on || !self.store.is_recording() {
+                return Some(request);
+            }
             i.next += 1;
             let id = i.next;
             i.held.push(Held { id, url, request, reply: tx });
@@ -804,9 +991,12 @@ impl Proxy {
         rx.await.unwrap_or(None)
     }
 
-    fn wants(&self, url: &str) -> bool {
+    fn wants(&self, flow: &Flow) -> bool {
+        if !self.store.is_recording() || !self.scope.lock().unwrap().allows(flow) {
+            return false;
+        }
         let i = self.intercept.lock().unwrap();
-        i.on && i.held.len() < MAX_WAITING && url.contains(&i.filter)
+        i.on && i.held.len() < MAX_WAITING && flow.url().contains(&i.filter)
     }
 
     /// One request and its response.
@@ -823,6 +1013,10 @@ impl Proxy {
     ) -> io::Result<bool> {
         let (mut body, odd) = framing(&head, None);
         let upgrade = !head.values("upgrade").is_empty();
+        let websocket = head.has_token("upgrade", "websocket");
+        // From here on: the switch may be flipped while the server is being reached.
+        let mut on = self.store.recording.subscribe();
+        let was = *on.borrow();
         let mut client_keeps = head.keeps_alive(false);
         let mut flow = Flow {
             kind: if target.tls { "https" } else { "http" }.into(),
@@ -834,12 +1028,38 @@ impl Proxy {
             ..Flow::default()
         };
 
+        // What the app holds, before anything is edited here.
+        let heard = self.store.is_recording() && self.scope.lock().unwrap().allows(&flow);
+        if heard {
+            self.jar.lock().unwrap().sent(&flow, &head);
+        }
         let mut request = head.0;
         let mut dropped = false;
         let small = matches!(body, Body::None) || matches!(body, Body::Len(n) if n <= MAX_HELD);
-        if !odd && !upgrade && small && self.wants(&flow.url()) {
+        // Scope and filter go by what the app asked for, whatever the rules make of it.
+        let asked = flow.clone();
+        // Match and replace, before the request is held, recorded or sent.
+        let (mut ahead, mut rewritten) = (Vec::new(), false);
+        let rules = self.replace.lock().unwrap().ready();
+        if heard && !odd && !rules.is_empty() {
+            let done = replace::request(rules, request, body, upgrade, r, w, || self.store.is_recording()).await?;
+            (request, body, ahead, rewritten) = (done.request, done.body, done.ahead, done.changed);
+            if let Some((method, path)) = done.line {
+                // An answer to HEAD has no body: the client would read the next one wrongly.
+                client_keeps &= (method == "HEAD") == (flow.method == "HEAD");
+                (flow.method, flow.path) = (method, path);
+            }
+            if rewritten {
+                flow.add_note(replace::REWRITTEN);
+                if !self.scope.lock().unwrap().allows(&flow) {
+                    flow.add_note(replace::LEFT_SCOPE);
+                }
+            }
+            done.notes.iter().for_each(|note| flow.add_note(note));
+        }
+        if !odd && !upgrade && small && self.wants(&asked) {
             let head = Head(request.clone());
-            if head.has_token("expect", "100-continue") {
+            if body != Body::None && head.has_token("expect", "100-continue") {
                 w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                 w.flush().await?;
             }
@@ -850,7 +1070,7 @@ impl Proxy {
                     if edited != request {
                         // It may now be something the client does not expect the answer to.
                         client_keeps = false;
-                        flow.note = EDITED.into();
+                        flow.add_note(EDITED);
                     }
                     let head = Head(edited);
                     (flow.method, flow.path) = (head.method(), head.target());
@@ -860,11 +1080,12 @@ impl Proxy {
             }
         }
 
-        let (id, up_rec, down_rec) = self.store.new_flow()?;
+        let keep = rewritten || self.scope.lock().unwrap().records(&flow);
+        let (id, up_rec, down_rec) = self.store.new_flow_if(keep)?;
         flow.id = id;
         if dropped {
             up_rec.write(&request)?;
-            flow.note = "dropped".into();
+            flow.add_note("dropped");
             self.store.add(flow);
             reply(w, "502 Bad Gateway", "text/plain", "Dropped in SharkHook.\n").await?;
             return Ok(false);
@@ -891,7 +1112,7 @@ impl Proxy {
                 Err(e) => {
                     up_rec.write(&request)?;
                     flow.status = 502;
-                    flow.note = format!("unreachable: {e}");
+                    flow.add_note(&format!("unreachable: {e}"));
                     self.store.add(flow);
                     let text = format!("SharkHook could not reach {}: {e}\n", target.host);
                     reply(w, "502 Bad Gateway", "text/plain", &text).await?;
@@ -907,14 +1128,23 @@ impl Proxy {
             uw.flush().await?;
             let through = odd || upgrade;
             let up = async {
-                relay(r, uw, if through { Body::Close } else { body }, Some(&up_rec)).await?;
+                let mut from = (&ahead[..]).chain(&mut *r);
+                relay(&mut from, uw, if through { Body::Close } else { body }, Some(&up_rec)).await?;
                 if through {
                     uw.shutdown().await?;
                 }
                 Ok::<_, io::Error>(())
             };
             // Outside a tunnel the client's next request may be for another server, so it stops at one answer.
-            let down = response(&self.store, ur, w, &mut flow, &down_rec, odd && in_tunnel);
+            let hear = |flow: &Flow, head: &Head| {
+                if heard && self.store.is_recording() {
+                    self.jar.lock().unwrap().received(flow, head, cookies::now());
+                }
+            };
+            let down = response(&self.store, ur, w, &mut flow, &down_rec, odd && in_tunnel, &hear);
+            // Off, nothing more is decrypted, and bytes missed would leave the messages after them unreadable. So a
+            // WebSocket ends when the proxy is switched, either way, and the app opens it again.
+            let switched = async { drop(on.wait_for(|on| *on != was).await) };
             tokio::pin!(up, down);
             // The server may answer before the body has been sent (100 Continue, an early error).
             tokio::select! {
@@ -931,9 +1161,13 @@ impl Proxy {
                     keeps?;
                     Ok(false)
                 }
+                () = switched, if websocket => Ok(false),
             }
         }
         .await;
+        if flow.status == 101 {
+            self.store.mark(id, "closed");
+        }
 
         match result {
             Ok(reuse) if reuse && client_keeps => Ok(true),
@@ -943,8 +1177,9 @@ impl Proxy {
             }
             Err(e) => {
                 *upstream = None;
-                if self.store.get(id).is_none() {
-                    flow.note = format!("failed: {e}");
+                // With no status yet, no answer has gone to the client.
+                if flow.status == 0 {
+                    flow.add_note(&format!("failed: {e}"));
                     self.store.add(flow);
                     reply(w, "502 Bad Gateway", "text/plain", &format!("SharkHook: {e}\n")).await?;
                     return Ok(false);
@@ -973,7 +1208,7 @@ impl Proxy {
                 w.flush().await
             }
             .await;
-            let answer = response(&self.store, &mut r, &mut sink, &mut flow, &down, odd).await;
+            let answer = response(&self.store, &mut r, &mut sink, &mut flow, &down, odd, &|_, _| {}).await;
             // The server may refuse the body and still have answered.
             if answer.is_err() { sent.and(answer) } else { answer }
         };
@@ -1133,6 +1368,298 @@ mod tests {
         let t = Target { host: "localhost".into(), port, tls: false, ip: Some(Ipv4Addr::LOCALHOST.into()) };
         assert!(REMOTE.scope(true, proxy.connect(&t, Vec::new())).await.is_err());
         assert!(REMOTE.scope(false, proxy.connect(&t, Vec::new())).await.is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_listener_moves_or_stays_where_it_was() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-rebind-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _inside = runtime.enter();
+        let up = |at: SocketAddr| std::net::TcpStream::connect_timeout(&at, Duration::from_secs(1)).is_ok();
+        // Aborting is not at once.
+        let gone = |at: SocketAddr| {
+            (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                !up(at)
+            })
+        };
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let first = proxy.listen("127.0.0.1:0", Mode::Http).unwrap();
+        let other = forward_spec("0=db.example.com:5432", false).unwrap().1;
+        let second = proxy.listen("127.0.0.1:0", Mode::Tcp(other)).unwrap();
+        let rules = proxy.listening.lock().unwrap()[0].rules.clone();
+        rules.send_replace(Rules { from_client: true, ..Rules::default() });
+
+        let moved = proxy.rebind(first, false, any).unwrap();
+        assert!(moved != first && up(moved) && gone(first));
+        // In the same place in the list, and it holds what it held.
+        assert_eq!(proxy.http_addr(), Some(moved));
+        assert_eq!(proxy.listening.lock().unwrap()[0].addr, moved);
+        assert!(proxy.listening.lock().unwrap()[0].rules.borrow().from_client);
+
+        // A port that is taken: the old one goes on.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(proxy.rebind(moved, false, taken.local_addr().unwrap()).is_err());
+        assert!(up(moved) && proxy.http_addr() == Some(moved));
+        // The same port on an address where another program has it: the old one has to come back.
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let there = SocketAddr::new("127.0.0.2".parse().unwrap(), moved.port());
+            let _taken = std::net::TcpListener::bind(there).unwrap();
+            assert!(proxy.rebind(moved, false, there).is_err());
+            assert!(up(moved) && proxy.http_addr() == Some(moved));
+        }
+        // The same port written another way: the old one is in the way, and has to let go first.
+        #[cfg(target_os = "linux")]
+        {
+            let same: SocketAddr = format!("[::ffff:127.0.0.1]:{}", moved.port()).parse().unwrap();
+            assert!(std::net::TcpListener::bind(same).is_err());
+            assert_eq!(proxy.rebind(moved, false, same).unwrap(), same);
+            assert!(up(moved) && proxy.http_addr() == Some(same));
+        }
+
+        // Both halves of a DNS listener move together.
+        let dns = proxy.listen("127.0.0.1:0", Mode::Dns { udp: true }).unwrap();
+        proxy.listen(&dns.to_string(), Mode::Dns { udp: false }).unwrap();
+        let moved = proxy.rebind(dns, false, any).unwrap();
+        let halves: Vec<bool> =
+            proxy.listening.lock().unwrap().iter().filter(|l| l.addr == moved).map(|l| l.udp).collect();
+        assert_eq!(halves, [true, false]);
+        assert_eq!(proxy.listening.lock().unwrap().len(), 4);
+        assert!(up(second));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The old socket is still in use for a while: the move waits for it, and the listener is not lost.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listener_that_is_busy_moves_on_its_own_port() {
+        use std::net::UdpSocket as Udp;
+        let dir = std::env::temp_dir().join(format!("sharkhook-busy-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _inside = runtime.enter();
+        let local = || {
+            let socket = Udp::bind("127.0.0.1:0").unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            socket
+        };
+        let (server, client) = (local(), local());
+        // The same port written another way: the old socket has to be let go first.
+        let again = |at: SocketAddr| -> SocketAddr { format!("[::ffff:127.0.0.1]:{}", at.port()).parse().unwrap() };
+        let mut buf = [0; 512];
+
+        // A DNS query waiting on a server that never answers.
+        proxy.names.lock().unwrap().upstream = Some(server.local_addr().unwrap());
+        let dns = proxy.listen("127.0.0.1:0", Mode::Dns { udp: true }).unwrap();
+        let query = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x01a\x04test\0\0\x01\0\x01";
+        client.send_to(query, dns).unwrap();
+        server.recv_from(&mut buf).unwrap();
+        assert_eq!(proxy.rebind(dns, true, again(dns)).unwrap(), again(dns));
+
+        // A datagram that is held: it is sent on, and the listener goes on holding.
+        let spec = format!("0={}", server.local_addr().unwrap());
+        let to = forward_spec(&spec, false).unwrap().1;
+        let at = proxy.listen("127.0.0.1:0", Mode::Udp(to)).unwrap();
+        let switch = |at| proxy.listening.lock().unwrap().iter().find(|l| l.addr == at).unwrap().rules.clone();
+        switch(at).send_replace(Rules { from_client: true, ..Rules::default() });
+        client.send_to(b"held", at).unwrap();
+        let held = (0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            proxy.messages.with(|waiting| !waiting.is_empty())
+        });
+        assert!(held, "the datagram was not held");
+        assert_eq!(proxy.rebind(at, true, again(at)).unwrap(), again(at));
+        let n = server.recv_from(&mut buf).unwrap().0;
+        assert_eq!(&buf[..n], b"held");
+        assert!(switch(again(at)).borrow().from_client);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sends one request through the proxy and returns what came back.
+    async fn through(proxy: SocketAddr, request: &str) -> String {
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut got = vec![0; 4096];
+        let n = client.read(&mut got).await.unwrap();
+        String::from_utf8_lossy(&got[..n]).into_owned()
+    }
+
+    #[tokio::test]
+    async fn off_and_out_of_scope_pass_unrecorded_and_a_login_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-passing-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false));
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = server.local_addr().unwrap();
+        // Answers each request with a new cookie, and says back what it was sent.
+        tokio::spawn(async move {
+            loop {
+                let (mut peer, _) = server.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 4096];
+                    while let Ok(n @ 1..) = peer.read(&mut buf).await {
+                        let said = &buf[..n];
+                        let head =
+                            format!("HTTP/1.1 200 OK\r\nSet-Cookie: sid=new; Path=/\r\nContent-Length: {n}\r\n\r\n");
+                        peer.write_all(&[head.as_bytes(), said].concat()).await.unwrap();
+                    }
+                });
+            }
+        });
+        let listening = proxy.listen("127.0.0.1:0", Mode::Http).unwrap();
+        let get = |path: &str| format!("GET http://{at}{path} HTTP/1.1\r\nHost: {at}\r\nCookie: lang=en\r\n\r\n");
+
+        proxy.store.recording.send_replace(false);
+        assert!(through(listening, &get("/off")).await.contains("GET /off "));
+        // CONNECT is a plain pipe then: nothing is read as TLS or HTTP, so no certificate of ours is involved.
+        let mut client = TcpStream::connect(listening).await.unwrap();
+        client.write_all(format!("CONNECT {at} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        let mut buf = vec![0; 4096];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 200 "));
+        client.write_all(b"\x16\x03\x01 not really").await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(buf[..n].ends_with(b"\x16\x03\x01 not really"));
+        assert!(proxy.store.flows().is_empty());
+        assert_eq!(proxy.jar.lock().unwrap().list(cookies::now()).count(), 0);
+        // Switched on, the pipe ends, so that the client comes again and is looked at.
+        proxy.store.recording.send_replace(true);
+        assert_eq!(timeout(Duration::from_secs(5), client.read(&mut buf)).await.unwrap().unwrap(), 0);
+
+        proxy.scope.lock().unwrap().set(&format!("!{}/private", at.ip()));
+        proxy.scope.lock().unwrap().record_only = true;
+        assert!(through(listening, &get("/private")).await.contains("GET /private "));
+        assert!(proxy.store.flows().is_empty());
+        assert!(through(listening, &get("/login")).await.contains("GET /login "));
+        assert_eq!(proxy.store.flows().len(), 1);
+
+        // A request sent from here is logged in as the app is.
+        let target = Target { host: at.ip().to_string(), port: at.port(), tls: false, ip: None };
+        let sent = proxy.with_cookies(&target, b"GET /me HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(sent, b"GET /me HTTP/1.1\r\nCookie: lang=en; sid=new\r\n\r\n");
+        assert!(proxy.with_cookies(&target, b"GET /private HTTP/1.1\r\n\r\n").is_none(), "out of scope");
+
+        proxy.store.clear().unwrap();
+        assert!(proxy.store.flows().is_empty());
+        let left =
+            std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "cap"));
+        assert_eq!(left.count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_websocket_is_recorded_only_when_it_should_be() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-upgraded-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false));
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = server.local_addr().unwrap();
+        // Agrees, hands out a cookie and says back what it is told.
+        tokio::spawn(async move {
+            while let Ok((mut peer, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let _ = peer.read(&mut vec![0; 4096]).await;
+                    let head = "HTTP/1.1 101 Go\r\nUpgrade: WebSocket\r\nSet-Cookie: sid=live; Path=/\r\n\r\n";
+                    peer.write_all(head.as_bytes()).await.unwrap();
+                    let (mut r, mut w) = peer.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        let listening = proxy.listen("127.0.0.1:0", Mode::Http).unwrap();
+        let open = async |path: &str| {
+            let mut client = TcpStream::connect(listening).await.unwrap();
+            let ask = format!("GET http://{at}{path} HTTP/1.1\r\nHost: {at}\r\nUpgrade: websocket\r\n\r\n");
+            client.write_all(ask.as_bytes()).await.unwrap();
+            assert!(read_head(&mut BufReader::with_capacity(1, &mut client)).await.unwrap().unwrap().status() == 101);
+            client
+        };
+        let say = async |client: &mut TcpStream| {
+            client.write_all(b"\x81\x02hi").await.unwrap();
+            let mut got = [0; 4];
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"\x81\x02hi");
+        };
+        proxy.scope.lock().unwrap().set(&format!("ws://{}/in", at.ip()));
+        proxy.scope.lock().unwrap().record_only = true;
+        let mut outside = open("/out").await;
+        say(&mut outside).await;
+        assert!(proxy.store.flows().is_empty());
+        assert_eq!(proxy.jar.lock().unwrap().list(cookies::now()).count(), 0);
+
+        let mut inside = open("/in").await;
+        say(&mut inside).await;
+        let flow = proxy.store.flows()[0].clone();
+        assert!(flow.is_websocket() && flow.note == "WebSocket", "{}", flow.note);
+        assert_eq!(proxy.jar.lock().unwrap().list(cookies::now()).count(), 1);
+        assert!(proxy.store.request(flow.id).unwrap().ends_with(b"\r\n\r\n"), "without the messages");
+
+        // Switched off, it ends, and so does one that is not recorded. The app's next one passes unseen until the proxy
+        // is on again.
+        let ends = async |client: &mut TcpStream| {
+            let mut buf = [0; 16];
+            assert_eq!(timeout(Duration::from_secs(5), client.read(&mut buf)).await.unwrap().unwrap(), 0);
+        };
+        let size = proxy.store.size(flow.id);
+        proxy.store.recording.send_replace(false);
+        ends(&mut inside).await;
+        ends(&mut outside).await;
+        assert_eq!(proxy.store.get(flow.id).unwrap().note, "WebSocket, closed");
+        let mut unseen = open("/in").await;
+        say(&mut unseen).await;
+        assert!(proxy.store.size(flow.id) == size && proxy.store.flows().len() == 1);
+        proxy.store.recording.send_replace(true);
+        ends(&mut unseen).await;
+
+        // Deleted while it is open, it works on and does not come back.
+        let mut again = open("/in").await;
+        proxy.store.clear().unwrap();
+        say(&mut again).await;
+        drop(again);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(proxy.store.flows().is_empty() && !dir.join("index.tsv").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn switched_off_while_connecting_ends_a_websocket_but_not_a_download() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-switched-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), true));
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = server.local_addr().unwrap();
+        let ask = async |tls: bool, upgrade: &str| {
+            let (mut client, io) = tokio::io::duplex(4096);
+            let target = Target { host: at.ip().to_string(), port: at.port(), tls, ip: None };
+            let proxy = proxy.clone();
+            tokio::spawn(async move { proxy.serve(Box::new(io), Some(target), None).await });
+            let ask = format!("GET / HTTP/1.1\r\nHost: {at}\r\nUpgrade: {upgrade}\r\n\r\n");
+            client.write_all(ask.as_bytes()).await.unwrap();
+            (client, server.accept().await.unwrap().0)
+        };
+
+        // The server is slow to shake hands, and the proxy is switched off meanwhile.
+        let (mut client, peer) = ask(true, "websocket").await;
+        proxy.store.recording.send_replace(false);
+        let config = proxy.ca.server_config("127.0.0.1").unwrap();
+        let mut peer = tokio_rustls::TlsAcceptor::from(config).accept(peer).await.unwrap();
+        let _ = peer.write_all(b"HTTP/1.1 101 Go\r\nUpgrade: websocket\r\n\r\n").await;
+        let mut got = Vec::new();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut got)).await.expect("it ends").unwrap();
+        assert!(proxy.store.flows().iter().all(|f| f.note.ends_with("closed")));
+
+        // An offer the server did not take up: an ordinary answer, which goes on.
+        proxy.store.recording.send_replace(true);
+        let (mut client, mut peer) = ask(false, "h2c").await;
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab").await.unwrap();
+        while !got.ends_with(b"ab") {
+            assert!(client.read_buf(&mut got).await.unwrap() > 0);
+        }
+        proxy.store.recording.send_replace(false);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        peer.write_all(b"cd").await.unwrap();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut got)).await.unwrap().unwrap();
+        assert!(got.ends_with(b"abcd"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

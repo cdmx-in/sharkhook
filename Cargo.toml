@@ -1,6 +1,6 @@
 [package]
 name = "sharkhook"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "See, decode, hold and resend the network traffic of apps you are testing"
@@ -17,9 +17,11 @@ brotli-decompressor = "6.4.2"
 eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "glow", "system_fonts", "x11", "wayland"] }
 flate2 = "1.2.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+regex-lite = "0.1"
 ring = "0.17.14"
 ruzstd = "0.9.1"
 rustls-native-certs = "0.8.5"
+serde_json = "1.0.150"
 time = { version = "0.3.55", features = ["local-offset"] }
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }

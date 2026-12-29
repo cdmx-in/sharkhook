@@ -1,4 +1,4 @@
-//! Writes flows as a .pcap that Wireshark opens. Decrypted TLS is written as plain text.
+//! Writes flows as a .pcap, the usual file of packet captures. Decrypted TLS is written as plain text.
 //! The IP addresses are made up (10.1.x.x client, 10.2.x.x server); ports and bytes are real.
 
 use std::{
@@ -91,6 +91,13 @@ fn write(out: &mut impl Write, store: &Store, ids: &[u64]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// One flow as a capture in memory.
+pub fn bytes(store: &Store, id: u64) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write(&mut out, store, &[id])?;
+    Ok(out)
 }
 
 /// Writes the given flows to `path`. The file holds decrypted traffic, so only this user can read it.

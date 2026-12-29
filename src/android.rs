@@ -30,7 +30,7 @@ allow them (usually debug builds), and rooted devices or emulators with the cert
 - Apps that pin their certificate refuse the connection.
 - Apps that ignore the system proxy, and QUIC (HTTP/3), do not pass through here.";
 
-const INSTALL: &str = "\
+pub const INSTALL: &str = "\
 To read HTTPS, install the certificate: sharkhook-ca.crt in the device's Download folder.
 - Android 11 and newer: Settings > Security & privacy > More security settings > Encryption & credentials > \
 Install a certificate > CA certificate > Install anyway, then pick the file.
@@ -39,7 +39,7 @@ for use with VPN and apps.
 - Names differ between makers: search Settings for \"certificate\".
 - Remove it when you are done: Encryption & credentials > User credentials, or Trusted credentials > User.";
 
-const UNPLUG: &str = "\
+pub const UNPLUG: &str = "\
 Stop or undo this before you unplug the device: until its proxy is put back, it has no internet.
 After a crash or an unplugged cable, connect it again and run: sharkhook android --off";
 
@@ -196,6 +196,24 @@ fn proxy_before(program: &Path, serial: &str, ours: &str) -> io::Result<String> 
         return Err(io::Error::other(format!("the device has a proxy SharkHook could not put back: {proxy}")));
     }
     Ok(proxy)
+}
+
+/// Each connected device, for a list to choose from: serial number, state and model.
+pub fn devices() -> io::Result<Vec<[String; 3]>> {
+    Ok(listed(&adb(&find_adb()?, &["devices", "-l"])?))
+}
+
+/// Reads what `adb devices -l` prints. Lines about adb itself start with `*`.
+fn listed(text: &str) -> Vec<[String; 3]> {
+    text.lines()
+        .filter(|l| !l.starts_with("List ") && !l.starts_with('*'))
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let (serial, state) = (words.next()?, words.next()?);
+            let model = words.find_map(|w| w.strip_prefix("model:")).unwrap_or_default().replace('_', " ");
+            Some([serial.into(), state.into(), model])
+        })
+        .collect()
 }
 
 /// Serial number and state of each device.
