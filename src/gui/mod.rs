@@ -29,6 +29,7 @@ use eframe::egui::{
 };
 use tokio::runtime::Handle;
 
+use crate::saved::Saved;
 use crate::{
     android::Android,
     browser::{self, Offer},
@@ -67,6 +68,8 @@ struct App {
     android_text: Arc<Mutex<Said>>,
     /// What one part of the window gives to a tool, taken up after the frame.
     handed: RefCell<Vec<Hand>>,
+    /// Where the listeners are kept, unless the command line named them.
+    saved: Option<Saved>,
 }
 
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
@@ -145,6 +148,7 @@ pub fn run(
     android: Arc<Android>,
     runtime: Handle,
     home: PathBuf,
+    saved: Option<Saved>,
     problem: Option<String>,
 ) -> Result<(), eframe::Error> {
     #[cfg(windows)]
@@ -159,6 +163,7 @@ pub fn run(
         android,
         android_text: Arc::default(),
         handed: RefCell::default(),
+        saved,
     };
     if let Some(problem) = problem {
         app.notices.say("start", Tone::Bad, problem);
@@ -262,6 +267,15 @@ impl App {
         }
     }
 
+    /// Keeps the listeners for next time.
+    fn remember(&self) {
+        if let Some(saved) = &self.saved
+            && let Err(e) = saved.save(&self.proxy)
+        {
+            self.notices.say("listen", Tone::Bad, format!("The listeners could not be saved for next time: {e}"));
+        }
+    }
+
     fn start_proxy(&self, was: Option<SocketAddr>) {
         let _inside = self.runtime.enter();
         // Where apps already look for it, or any free port when that one is taken.
@@ -271,6 +285,7 @@ impl App {
             Ok(addr) => self.notices.say("listen", Tone::Good, format!("The proxy is listening on {addr}.")),
             Err(e) => self.notices.say("listen", Tone::Bad, format!("The proxy could not start: {e}.")),
         }
+        self.remember();
     }
 
     /// Changes the scope and keeps it with the project.
@@ -500,13 +515,13 @@ impl Gui {
                 self.app.set_proxy(running, self.proxy_was);
             }
             if let Some(addr) = now {
-                let tip = "The proxy is listening here. Click to copy the address.";
+                let tip = "The proxy is listening here. Click to change or copy the address.";
                 // A narrow window with something waiting has room for the port only.
                 let short = waiting > 0 && width < 640.0;
                 let text = if short { format!(":{}", addr.port()) } else { addr.to_string() };
-                if choice(ui, running, icon::TCP, &text).on_hover_text(tip).clicked() {
-                    ui.ctx().copy_text(addr.to_string());
-                    self.app.notices.say("copy", Tone::Good, format!("Copied {addr}."));
+                let chip = choice(ui, running, icon::TCP, &format!("{text}  {}", icon::DOWN)).on_hover_text(tip);
+                if listeners::address_menu(&chip, &self.app, addr) {
+                    self.dialog = Some(Dialog::Listener(Form::change(addr, false, "Proxy")));
                 }
             }
             let text = if width < 600.0 { "Browser" } else { "Open test browser" };
@@ -737,7 +752,7 @@ impl Gui {
             match detail::welcome(ui, &self.app) {
                 Some(Start::Browser) => self.app.open_browser(),
                 Some(Start::Certificate) => self.dialog = Some(Dialog::Certificate(Renewal::No)),
-                Some(Start::Listener) => self.dialog = Some(Dialog::Listener(Form::default())),
+                Some(Start::Listener) => self.dialog = Some(Dialog::Listener(Form::forwarder())),
                 None => {}
             }
             false
@@ -887,9 +902,9 @@ impl Gui {
             .flatten();
         let below = 32.0 + shown.as_ref().map_or(0.0, |s| s.response.rect.height());
         let edge = shown.as_ref().map(|s| s.response.rect);
-        if let Some((add, android)) = shown.map(|s| s.inner) {
-            if add {
-                self.dialog = Some(Dialog::Listener(Form::default()));
+        if let Some((form, android)) = shown.map(|s| s.inner) {
+            if let Some(form) = form {
+                self.dialog = Some(Dialog::Listener(form));
             }
             if android {
                 self.dialog = Some(Dialog::Android);
@@ -990,6 +1005,7 @@ mod tests {
                 android: Arc::new(Android::new(&home)),
                 android_text: Arc::default(),
                 handed: RefCell::default(),
+                saved: None,
             };
             let ctx = Context::default();
             theme::install(&ctx);
@@ -1347,7 +1363,8 @@ mod tests {
             Dialog::Logs,
             Dialog::Cookies,
         ];
-        for dialog in rest.into_iter().chain(Form::each().map(Dialog::Listener)) {
+        let here = rig.gui.app.proxy.http_addr().unwrap();
+        for dialog in rest.into_iter().chain(Form::each().chain(Form::changes(here)).map(Dialog::Listener)) {
             rig.gui.dialog = Some(dialog);
             rig.check("dialog", &mut wrong);
         }

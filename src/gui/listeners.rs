@@ -1,11 +1,14 @@
 //! Where apps can connect: a table of listeners with what each one holds.
 
-use eframe::egui::{self, FontId, Rect, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, vec2};
+use std::net::SocketAddr;
+
+use eframe::egui::{self, FontId, Rect, Response, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, vec2};
 
 use super::{
     App,
+    dialogs::Form,
     theme::{colors, icon, strong, tint},
-    widgets::{Look, Tone, button, cell, item, select, soft, switch, tag},
+    widgets::{Look, Tone, button, cell, item, menu, select, soft, switch, tag},
 };
 use crate::{android::Android, intercept::Framing, proxy::Listening};
 
@@ -15,7 +18,7 @@ const HOLD_DOWN: &str = "Hold \u{e040}";
 
 pub fn kind_icon(kind: &str) -> &'static str {
     match kind {
-        "HTTP" => icon::HTTP,
+        "HTTP" | "Proxy" => icon::HTTP,
         "TLS" => icon::LOCK,
         "UDP" => icon::UDP,
         "Transparent" => icon::TRANSPARENT,
@@ -34,18 +37,34 @@ fn leads_to(l: &Listening) -> String {
     }
 }
 
-/// Returns true when the user wants to add one, or the Android dialog has something to say.
-pub fn show(ui: &mut Ui, app: &App) -> (bool, bool) {
+/// What a click on a listener's address offers. Returns true when the address is to be changed.
+pub fn address_menu(response: &Response, app: &App, addr: SocketAddr) -> bool {
+    let mut change = false;
+    menu(response, 230.0, |ui| {
+        change = item(ui, false, icon::RESEND, "Change address or port").clicked();
+        if item(ui, false, icon::COPY, "Copy the address").clicked() {
+            ui.ctx().copy_text(addr.to_string());
+            app.notices.say("copy", Tone::Good, format!("Copied {addr}."));
+        }
+    });
+    change
+}
+
+/// Returns the form to add or change one when the user asks for it, and whether the Android dialog has something
+/// to say.
+pub fn show(ui: &mut Ui, app: &App) -> (Option<Form>, bool) {
     let row = |l: &Listening| (l.addr, l.udp, l.kind, leads_to(l), l.rules.clone());
     let all: Vec<_> = app.proxy.listening.lock().unwrap().iter().map(row).collect();
-    let (mut add, mut android) = (false, false);
+    let (mut form, mut android) = (None, false);
     ui.horizontal(|ui| {
         ui.label(strong("Listeners"));
         if ui.available_width() > 420.0 {
             soft(ui, "Apps connect to these addresses.");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            add = button(ui, Look::Plain, icon::PLUS, "Add a listener").clicked();
+            if button(ui, Look::Plain, icon::PLUS, "Add a listener").clicked() {
+                form = Some(Form::default());
+            }
         });
     });
     if all.is_empty() {
@@ -53,7 +72,7 @@ pub fn show(ui: &mut Ui, app: &App) -> (bool, bool) {
             ui,
             "SharkHook is not listening anywhere, so no traffic can reach it. Start the proxy above, or add a listener.",
         );
-        return (add, android);
+        return (form, android);
     }
     let c = colors(ui);
     let width = ui.available_width();
@@ -100,10 +119,10 @@ pub fn show(ui: &mut Ui, app: &App) -> (bool, bool) {
             within(at_address, &mut |ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 ui.label(RichText::new(kind_icon(kind)).color(c.accent));
-                let text = egui::Label::new(RichText::new(addr.to_string()).monospace());
-                if ui.add(text.truncate().sense(Sense::click())).on_hover_text("Copy this address").clicked() {
-                    ui.ctx().copy_text(addr.to_string());
-                    app.notices.say("copy", Tone::Good, format!("Copied {addr}."));
+                let text = egui::Label::new(RichText::new(format!("{addr} {}", icon::DOWN)).monospace());
+                let text = ui.add(text.truncate().sense(Sense::click()));
+                if address_menu(&text.on_hover_text("Change or copy this address"), app, addr) {
+                    form = Some(Form::change(addr, udp, kind));
                 }
             });
             within(at_to, &mut |ui| {
@@ -147,12 +166,17 @@ pub fn show(ui: &mut Ui, app: &App) -> (bool, bool) {
                 }
             }
             within(at_stop, &mut |ui| {
-                if button(ui, Look::Quiet, icon::STOP, "").on_hover_text("Stop listening here").clicked() {
+                if button(ui, Look::Quiet, icon::STOP, "").on_hover_text("Stop listening and remove it").clicked() {
                     if Some(addr) == app.proxy.http_addr() && app.android.serials() != Some(Vec::new()) {
                         android = true;
                         app.adb(Android::stop);
                     }
                     app.proxy.stop(addr, udp);
+                    // To the user a DNS listener is one, whichever of its two rows is pressed.
+                    if kind == "DNS" {
+                        app.proxy.stop(addr, !udp);
+                    }
+                    app.remember();
                     app.notices.say("listen", Tone::Info, format!("Stopped listening on {addr}."));
                 }
             });
@@ -160,5 +184,5 @@ pub fn show(ui: &mut Ui, app: &App) -> (bool, bool) {
         }
         ui.add_space(4.0);
     });
-    (add, android)
+    (form, android)
 }

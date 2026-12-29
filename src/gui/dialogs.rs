@@ -3,6 +3,7 @@
 #[cfg(windows)]
 use std::process::Command;
 use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -14,14 +15,14 @@ use super::{
     listeners::kind_icon,
     table::{day_and_clock, thousands},
     theme::{colors, icon, mono, strong, tint},
-    widgets::{Look, Tone, button, callout, choice, dialog, enabled, field, soft, spinner, switch},
+    widgets::{Look, Tone, button, callout, choice, dialog, enabled, field, item, select, soft, spinner, switch},
 };
 use crate::{
     android,
     browser::{self, Offer},
     cookies::{self, Cookie},
     dns::plain,
-    proxy::{Mode, forward_spec, listen_addr},
+    proxy::{Mode, forward_spec},
     scope::Scope,
     store::{changed, warn},
     transparent,
@@ -48,11 +49,27 @@ pub enum Renewal {
     Done,
 }
 
-/// What is typed to add a listener.
+/// Who can connect to a listener.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Reach {
+    #[default]
+    Here,
+    Network,
+    One,
+}
+
+/// What is typed to add a listener, or to change where one listens.
 #[derive(Default)]
 pub struct Form {
     kind: Kind,
-    listen: String,
+    /// The one being changed: its address, and whether it takes datagrams.
+    change: Option<(SocketAddr, bool)>,
+    reach: Reach,
+    /// The address for `Reach::One`.
+    host: String,
+    /// This machine's addresses, to pick one from.
+    own: Option<Vec<String>>,
+    port: String,
     target: String,
     names: String,
     resolver: String,
@@ -63,6 +80,7 @@ pub struct Form {
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Kind {
     #[default]
+    Proxy,
     Tcp,
     Tls,
     Udp,
@@ -71,7 +89,8 @@ enum Kind {
 }
 
 impl Kind {
-    const ALL: [(Kind, &str, &str); 5] = [
+    const ALL: [(Kind, &str, &str); 6] = [
+        (Kind::Proxy, "Proxy", "For an app or device with a proxy setting: HTTP, HTTPS and SOCKS5."),
         (Kind::Tcp, "TCP", "For an app that lets you change its server address. Its connections go on to one server."),
         (
             Kind::Tls,
@@ -115,44 +134,165 @@ fn footer(ui: &mut Ui, buttons: impl FnOnce(&mut Ui)) {
 impl Form {
     pub fn each() -> impl Iterator<Item = Form> {
         let problem = "Could not listen on 127.0.0.1:9000: another program already uses this port.";
-        Kind::ALL.into_iter().map(|k| Form { kind: k.0, problem: problem.into(), ..Form::default() })
+        // As large as it gets: one address, which others can reach.
+        let form = |k: (Kind, _, _)| Form {
+            kind: k.0,
+            problem: problem.into(),
+            reach: Reach::One,
+            host: "192.168.100.100".into(),
+            ..Form::default()
+        };
+        Kind::ALL.into_iter().map(form)
+    }
+
+    pub fn changes(addr: SocketAddr) -> impl Iterator<Item = Form> {
+        let form = move |reach| Form { reach, ..Form::change(addr, false, "Proxy") };
+        [Reach::Here, Reach::Network, Reach::One].into_iter().map(form)
     }
 }
 
+/// This machine's IPv4 addresses, as far as the standard library reaches: Linux lists them in a file, and Windows
+/// gives them when asked for its own name. Any other can be typed.
+fn own_addresses() -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let table = std::fs::read_to_string("/proc/net/fib_trie").unwrap_or_default();
+        let mut last = "";
+        for line in table.lines().map(str::trim) {
+            match line.split_once("-- ") {
+                Some((_, address)) => last = address,
+                None if line == "/32 host LOCAL" => found.push(last.into()),
+                None => {}
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(name) = std::env::var("COMPUTERNAME")
+        && let Ok(all) = std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), 0))
+    {
+        found.extend(all.filter(SocketAddr::is_ipv4).map(|a| a.ip().to_string()));
+    }
+    found.retain(|a| !a.starts_with("127."));
+    found.sort();
+    found.dedup();
+    found
+}
+
 impl Form {
-    /// Returns true when it is done.
-    fn show(&mut self, ui: &mut Ui, app: &App) -> bool {
+    /// For an app that has no proxy setting.
+    pub fn forwarder() -> Form {
+        Form { kind: Kind::Tcp, ..Form::default() }
+    }
+
+    /// Changes where the listener of `kind` on `addr` listens.
+    pub fn change(addr: SocketAddr, udp: bool, kind: &str) -> Form {
+        let kind = Kind::ALL.into_iter().find(|k| k.1 == kind).map_or(Kind::Proxy, |k| k.0);
+        let reach = match addr.ip() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST) => Reach::Here,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED) => Reach::Network,
+            _ => Reach::One,
+        };
+        let host = if reach == Reach::One { addr.ip().to_string() } else { String::new() };
+        Form { kind, change: Some((addr, udp)), reach, host, port: addr.port().to_string(), ..Form::default() }
+    }
+
+    /// The choice of who can connect, and with which port.
+    fn place(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for (kind, name, _) in Kind::ALL {
-                if choice(ui, self.kind == kind, kind_icon(name), name).clicked() {
-                    self.kind = kind;
+            ui.label(strong("Who can connect"));
+            for (reach, name) in
+                [(Reach::Here, "This machine only"), (Reach::Network, "All interfaces"), (Reach::One, "One address")]
+            {
+                if choice(ui, self.reach == reach, "", name).clicked() {
+                    self.reach = reach;
                     self.problem.clear();
                 }
             }
         });
-        let (_, _, about) = Kind::ALL.into_iter().find(|k| k.0 == self.kind).unwrap_or(Kind::ALL[0]);
-        soft(ui, about);
-        ui.add_space(6.0);
+        if self.reach == Reach::One {
+            let own = self.own.get_or_insert_with(own_addresses);
+            ui.horizontal(|ui| {
+                let room = if own.is_empty() { ui.available_width() } else { ui.available_width() - 168.0 };
+                ui.add(field(&mut self.host, "", "An address of this machine").desired_width(room - 20.0));
+                if !own.is_empty() {
+                    select(ui, "", "Pick one", 160.0, |ui| {
+                        for address in own.iter() {
+                            if item(ui, self.host == *address, "", address).clicked() {
+                                self.host.clone_from(address);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let open = match self.reach {
+            Reach::Here => false,
+            Reach::Network => true,
+            Reach::One => self.host.trim().parse().is_ok_and(|ip: IpAddr| !ip.is_loopback()),
+        };
+        if open {
+            let c = colors(ui).warn;
+            callout(ui, c, icon::WARNING, "Others on your network can connect here and use it.");
+        }
         let example = match self.kind {
+            Kind::Proxy => "8080",
             Kind::Transparent => "443",
             Kind::Dns => "53",
             _ => "9000",
         };
-        let hint = format!(
-            "A port alone can only be used from this machine. Write 0.0.0.0:{example} to let other devices in."
-        );
-        let first = row(ui, "Listen on port", &hint, &mut self.listen, example);
+        let first = row(ui, "Port", "", &mut self.port, example);
         if !self.touched {
             self.touched = true;
             first.request_focus();
         }
+    }
+
+    /// The address and port as typed.
+    fn address(&self) -> Result<SocketAddr, String> {
+        let port = self.port.trim();
+        if port.is_empty() {
+            return Err("Which port should SharkHook listen on? Any free number from 1024 to 65535 will do.".into());
+        }
+        let port = port.parse().map_err(|_| format!("{port} is not a port. Write a number from 1 to 65535."))?;
+        let ip = match self.reach {
+            Reach::Here => Ipv4Addr::LOCALHOST.into(),
+            Reach::Network => Ipv4Addr::UNSPECIFIED.into(),
+            Reach::One => {
+                let host = self.host.trim();
+                host.parse().map_err(|_| "Which address? Write one of this machine's, such as 192.168.1.20.")?
+            }
+        };
+        Ok(SocketAddr::new(ip, port))
+    }
+
+    /// Returns true when it is done.
+    fn show(&mut self, ui: &mut Ui, app: &App) -> bool {
+        if let Some((from, _)) = self.change {
+            soft(ui, format!("It listens on {from} now. Connections that are open go on."));
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (kind, name, _) in Kind::ALL {
+                    if choice(ui, self.kind == kind, kind_icon(name), name).clicked() {
+                        self.kind = kind;
+                        self.problem.clear();
+                    }
+                }
+            });
+            let (_, _, about) = Kind::ALL.into_iter().find(|k| k.0 == self.kind).unwrap_or(Kind::ALL[0]);
+            soft(ui, about);
+        }
+        self.place(ui);
+        // Only the place is changed.
         match self.kind {
+            _ if self.change.is_some() => {}
+            Kind::Proxy => {}
             Kind::Transparent => {
-                let hint = "Optional. Where to send connections that name no server, or *:443 for another port.";
+                let hint = "Optional. For connections that name no server, or *:443 for another port.";
                 row(ui, "Otherwise send to", hint, &mut self.target, "game.example.com:7000");
-                let hint =
-                    "Optional. Needed when a hosts file points the name here, so that SharkHook finds the real server.";
+                let hint = "Optional. Needed when a hosts file points the name here.";
                 row(ui, "Look up real addresses at", hint, &mut self.resolver, "1.1.1.1");
             }
             Kind::Dns => {
@@ -169,20 +309,29 @@ impl Form {
             callout(ui, c, icon::BAD, &self.problem);
         }
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let mut add = enter;
+        let mut go = enter;
         let mut cancel = false;
+        let (sign, word) = match self.change {
+            Some(_) => (icon::CHECK, "Save"),
+            None => (icon::PLUS, "Add listener"),
+        };
         footer(ui, |ui| {
-            add |= button(ui, Look::Primary, icon::PLUS, "Add listener").clicked();
+            go |= button(ui, Look::Primary, sign, word).clicked();
             cancel = button(ui, Look::Quiet, "", "Cancel").clicked();
         });
         if cancel {
             return true;
         }
-        if !add {
+        if !go {
             return false;
         }
-        match self.add(app) {
+        let done = match self.change {
+            Some((from, udp)) => self.save(app, from, udp),
+            None => self.add(app),
+        };
+        match done {
             Ok(said) => {
+                app.remember();
                 app.notices.say("listen", Tone::Good, said);
                 true
             }
@@ -193,11 +342,25 @@ impl Form {
         }
     }
 
-    fn add(&self, app: &App) -> Result<String, String> {
-        let (listen, target) = (self.listen.trim(), self.target.trim());
-        if listen.is_empty() {
-            return Err("Which port should SharkHook listen on? Any free number from 1024 to 65535 will do.".into());
+    fn save(&self, app: &App, from: SocketAddr, udp: bool) -> Result<String, String> {
+        let to = self.address()?;
+        // A captured device goes on pointing at the old port.
+        let captured = Some(from) == app.proxy.http_addr() && app.android.serials() != Some(Vec::new());
+        let _inside = app.runtime.enter();
+        let now = app.proxy.rebind(from, udp, to).map_err(|e| format!("Could not listen on {to}: {e}."))?;
+        if now == from {
+            return Ok(format!("Still listening on {now}."));
         }
+        if captured {
+            app.adb(android::Android::stop);
+        }
+        let android = if captured { " The Android capture was stopped: start it again." } else { "" };
+        Ok(format!("Now listening on {now}. Give this address to whatever used {from}.{android}"))
+    }
+
+    fn add(&self, app: &App) -> Result<String, String> {
+        let target = self.target.trim();
+        let listen = self.address()?.to_string();
         if target.is_empty() && matches!(self.kind, Kind::Tcp | Kind::Tls | Kind::Udp) {
             return Err(
                 "Where should the traffic go? Write the server and its port, such as db.example.com:5432.".into()
@@ -212,6 +375,7 @@ impl Form {
         let understood = |e: std::io::Error| format!("That does not look right: {e}.");
         let spec = format!("{listen}={target}");
         let addr = match self.kind {
+            Kind::Proxy => bind(&listen, Mode::Http)?,
             Kind::Dns => {
                 let names: Vec<String> = self.names.split([',', ' ']).filter(|n| !n.is_empty()).map(plain).collect();
                 if names.is_empty() {
@@ -220,7 +384,6 @@ impl Form {
                 let Some(resolver) = resolver else {
                     return Err("Which DNS server knows the other names? Write its address, such as 1.1.1.1.".into());
                 };
-                let listen = listen_addr(listen);
                 let addr = bind(&listen, Mode::Dns { udp: true })?;
                 // The same port for both, also when any free one was asked for.
                 if let Err(e) = bind(&addr.to_string(), Mode::Dns { udp: false }) {
@@ -251,6 +414,7 @@ impl Form {
             }
         };
         Ok(match self.kind {
+            Kind::Proxy => format!("The proxy is listening on {addr}. Set it as the proxy of your app or device."),
             Kind::Dns => format!("Answering DNS on {addr}. Set this machine as the DNS server on your device."),
             Kind::Transparent => format!("Listening on {addr}. Now point the app's server name here."),
             _ => format!("Listening on {addr}. Point the app there instead of at {target}."),
@@ -701,7 +865,13 @@ fn cookies(ui: &mut Ui, app: &App) -> bool {
 /// Draws the open dialog. Returns true when it should go.
 pub fn show(ctx: &Context, app: &App, open: &mut Dialog, devices: &Devices, close_anyway: &mut bool) -> bool {
     let (done, close) = match open {
-        Dialog::Listener(form) => dialog(ctx, "listener", icon::PLUS, "Add a listener", 480.0, |ui| form.show(ui, app)),
+        Dialog::Listener(form) => {
+            let (sign, title) = match form.change {
+                Some(_) => (icon::TCP, "Change where it listens"),
+                None => (icon::PLUS, "Add a listener"),
+            };
+            dialog(ctx, "listener", sign, title, 520.0, |ui| form.show(ui, app))
+        }
         Dialog::Certificate(renewal) => dialog(ctx, "certificate", icon::CERTIFICATE, "Certificate", 520.0, |ui| {
             certificate(ui, app, renewal);
             false

@@ -122,8 +122,14 @@ flag makes this browser, and nothing else on your system, accept certificates fr
   browser closes.
 - **Hold requests** makes each request wait for you, all of them or only addresses with a certain text. What waits is
   orange, and nothing else is.
-- **Listeners**, at the bottom, are the addresses apps connect to. **Add a listener** covers everything in the
-  sections below: TCP, TLS, UDP, transparent and DNS.
+- **Listeners**, at the bottom, are the addresses apps connect to. **Add a listener** covers another proxy and
+  everything in the sections below: TCP, TLS, UDP, transparent and DNS.
+- To move a listener, click its address, there or in the chip beside the **Proxy** switch, and choose **Change address
+  or port**: this machine only, all interfaces or one address. If the new place cannot be used, it stays where it was.
+  The square button removes it. Beyond this machine, others on your network can use it.
+- The window starts with the listeners you left it with (kept in `~/.sharkhook/listeners`). If the proxy's port is in
+  use by then, it says so and takes a free one for now. With `--listen`, `--tcp` and the like on the command line, it
+  starts those instead and leaves the kept ones alone.
 - The sun or moon at the top right switches between dark, light and the colours of your system.
 - In a small window the list and the details take turns, and the buttons move into a menu.
 

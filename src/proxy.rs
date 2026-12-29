@@ -77,6 +77,7 @@ pub struct Target {
     pub ip: Option<IpAddr>,
 }
 
+#[derive(Clone)]
 pub enum Mode {
     Http,
     Tcp(Target),
@@ -89,6 +90,28 @@ pub enum Mode {
     Dns {
         udp: bool,
     },
+}
+
+impl Mode {
+    /// The command line option that starts it again on `at`. The TCP half of a DNS listener has none: `--dns`
+    /// starts both.
+    pub fn option(&self, at: impl std::fmt::Display) -> Option<String> {
+        let to = |t: &Target| match t.host.as_str() {
+            "" => format!("*:{}", t.port),
+            host if host.contains(':') => format!("[{host}]:{}", t.port),
+            host => format!("{host}:{}", t.port),
+        };
+        Some(match self {
+            Mode::Http => format!("--listen {at}"),
+            Mode::Tcp(t) => format!("--tcp {at}={}", to(t)),
+            Mode::Tls(t) => format!("--tls {at}={}", to(t)),
+            Mode::Udp(t) => format!("--udp {at}={}", to(t)),
+            Mode::Transparent(t) if t.port == 0 => format!("--transparent {at}"),
+            Mode::Transparent(t) => format!("--transparent {at}={}", to(t)),
+            Mode::Dns { udp: true } => format!("--dns {at}"),
+            Mode::Dns { udp: false } => return None,
+        })
+    }
 }
 
 /// Where datagrams go: all to one place, or where each says, from one SOCKS client.
@@ -123,6 +146,7 @@ pub struct Listening {
     pub udp: bool,
     /// Which messages to hold on its TCP, TLS and UDP flows.
     pub rules: Switch,
+    pub mode: Mode,
     task: AbortHandle,
 }
 
@@ -396,6 +420,88 @@ impl Proxy {
     /// Binds now, so errors reach the caller, then serves in the background.
     /// Must be called inside the tokio runtime.
     pub fn listen(self: &Arc<Self>, addr: &str, mode: Mode) -> io::Result<SocketAddr> {
+        let addr = addr.to_socket_addrs()?.next().ok_or_else(|| bad("cannot resolve listen address"))?;
+        let listening = self.open(addr, mode, Switch::default())?;
+        let local = listening.addr;
+        self.listening.lock().unwrap().push(listening);
+        Ok(local)
+    }
+
+    /// Moves the listener on `from` (for DNS, both of them) to `to`. When `to` cannot be used, it stays where it
+    /// was. Connections that are open go on. Must be called inside the tokio runtime, but not from one of its tasks.
+    pub fn rebind(self: &Arc<Self>, from: SocketAddr, udp: bool, to: SocketAddr) -> io::Result<SocketAddr> {
+        let (dns, moved) = {
+            let all = self.listening.lock().unwrap();
+            let this = all.iter().find(|l| l.addr == from && l.udp == udp);
+            let dns = this.ok_or_else(|| bad("that listener has stopped"))?.kind == "DNS";
+            let mine = all.iter().filter(|l| l.addr == from && (l.udp == udp || dns && l.kind == "DNS"));
+            (dns, mine.map(|l| (l.mode.clone(), l.rules.clone())).collect::<Vec<_>>())
+        };
+        if to == from {
+            return Ok(from);
+        }
+        let open = |mut at: SocketAddr| {
+            let mut new: Vec<Listening> = Vec::new();
+            for (mode, rules) in &moved {
+                match self.open(at, mode.clone(), rules.clone()) {
+                    // The other half of a DNS listener takes the same port, also when any free one was asked for.
+                    Ok(l) => {
+                        at = l.addr;
+                        new.push(l);
+                    }
+                    Err(e) => {
+                        new.iter().for_each(|l| l.task.abort());
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(new)
+        };
+        // A port that was just let go can take a moment to be free.
+        let soon = |at| {
+            for _ in 0..50 {
+                match open(at) {
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse => std::thread::sleep(Duration::from_millis(10)),
+                    done => return done,
+                }
+            }
+            open(at)
+        };
+        // Takes the old ones off the list, and says where they were.
+        let close = || {
+            let mut all = self.listening.lock().unwrap();
+            let mine = |l: &Listening| l.addr == from && (l.udp == udp || dns && l.kind == "DNS");
+            let place = all.iter().position(mine).unwrap_or(all.len());
+            all.retain(|l| {
+                let this = mine(l);
+                if this {
+                    l.task.abort();
+                }
+                !this
+            });
+            place
+        };
+        let (place, new, moved_to) = match open(to) {
+            Ok(new) => (close(), new, Ok(())),
+            // It may be the old one that holds the port: then it has to let go first.
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && to.port() == from.port() => {
+                let place = close();
+                match soon(to) {
+                    Ok(new) => (place, new, Ok(())),
+                    Err(e) => (place, soon(from)?, Err(e)),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let now = new.first().map_or(from, |l| l.addr);
+        let mut all = self.listening.lock().unwrap();
+        let place = place.min(all.len());
+        all.splice(place..place, new);
+        moved_to.map(|()| now)
+    }
+
+    /// Binds and starts serving, without listing it.
+    fn open(self: &Arc<Self>, addr: SocketAddr, mode: Mode, rules: Switch) -> io::Result<Listening> {
         let udp = matches!(mode, Mode::Udp(_) | Mode::Dns { udp: true });
         let (kind, target) = match &mode {
             Mode::Http => ("HTTP", None),
@@ -406,7 +512,7 @@ impl Proxy {
             Mode::Dns { .. } => ("DNS", None),
         };
         let target = target.map(|t| format!("{}:{}", t.host, t.port)).unwrap_or_default();
-        let addr = addr.to_socket_addrs()?.next().ok_or_else(|| bad("cannot resolve listen address"))?;
+        let kept = mode.clone();
         let explain = |e: io::Error| {
             let text = match e.kind() {
                 io::ErrorKind::AddrInUse => {
@@ -421,7 +527,6 @@ impl Proxy {
             io::Error::new(e.kind(), text)
         };
         let me = self.clone();
-        let rules = Switch::default();
         let (local, task) = if udp {
             let socket = std::net::UdpSocket::bind(addr).map_err(explain)?;
             socket.set_nonblocking(true)?;
@@ -441,8 +546,7 @@ impl Proxy {
             (listener.local_addr()?, tokio::spawn(me.accept(listener, Arc::new(mode), rules.clone())))
         };
         let task = task.abort_handle();
-        self.listening.lock().unwrap().push(Listening { addr: local, kind, target, udp, rules, task });
-        Ok(local)
+        Ok(Listening { addr: local, kind, target, udp, rules, mode: kept, task })
     }
 
     /// Address of the first HTTP proxy listener.
@@ -1222,6 +1326,67 @@ mod tests {
         let t = Target { host: "localhost".into(), port, tls: false, ip: Some(Ipv4Addr::LOCALHOST.into()) };
         assert!(REMOTE.scope(true, proxy.connect(&t, Vec::new())).await.is_err());
         assert!(REMOTE.scope(false, proxy.connect(&t, Vec::new())).await.is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_listener_moves_or_stays_where_it_was() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-rebind-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _inside = runtime.enter();
+        let up = |at: SocketAddr| std::net::TcpStream::connect_timeout(&at, Duration::from_secs(1)).is_ok();
+        // Aborting is not at once.
+        let gone = |at: SocketAddr| {
+            (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                !up(at)
+            })
+        };
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let first = proxy.listen("127.0.0.1:0", Mode::Http).unwrap();
+        let other = forward_spec("0=db.example.com:5432", false).unwrap().1;
+        let second = proxy.listen("127.0.0.1:0", Mode::Tcp(other)).unwrap();
+        let rules = proxy.listening.lock().unwrap()[0].rules.clone();
+        rules.send_replace(Rules { from_client: true, ..Rules::default() });
+
+        let moved = proxy.rebind(first, false, any).unwrap();
+        assert!(moved != first && up(moved) && gone(first));
+        // In the same place in the list, and it holds what it held.
+        assert_eq!(proxy.http_addr(), Some(moved));
+        assert_eq!(proxy.listening.lock().unwrap()[0].addr, moved);
+        assert!(proxy.listening.lock().unwrap()[0].rules.borrow().from_client);
+
+        // A port that is taken: the old one goes on.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(proxy.rebind(moved, false, taken.local_addr().unwrap()).is_err());
+        assert!(up(moved) && proxy.http_addr() == Some(moved));
+        // The same port on an address where another program has it: the old one has to come back.
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let there = SocketAddr::new("127.0.0.2".parse().unwrap(), moved.port());
+            let _taken = std::net::TcpListener::bind(there).unwrap();
+            assert!(proxy.rebind(moved, false, there).is_err());
+            assert!(up(moved) && proxy.http_addr() == Some(moved));
+        }
+        // The same port written another way: the old one is in the way, and has to let go first.
+        #[cfg(target_os = "linux")]
+        {
+            let same: SocketAddr = format!("[::ffff:127.0.0.1]:{}", moved.port()).parse().unwrap();
+            assert!(std::net::TcpListener::bind(same).is_err());
+            assert_eq!(proxy.rebind(moved, false, same).unwrap(), same);
+            assert!(up(moved) && proxy.http_addr() == Some(same));
+        }
+
+        // Both halves of a DNS listener move together.
+        let dns = proxy.listen("127.0.0.1:0", Mode::Dns { udp: true }).unwrap();
+        proxy.listen(&dns.to_string(), Mode::Dns { udp: false }).unwrap();
+        let moved = proxy.rebind(dns, false, any).unwrap();
+        let halves: Vec<bool> =
+            proxy.listening.lock().unwrap().iter().filter(|l| l.addr == moved).map(|l| l.udp).collect();
+        assert_eq!(halves, [true, false]);
+        assert_eq!(proxy.listening.lock().unwrap().len(), 4);
+        assert!(up(second));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

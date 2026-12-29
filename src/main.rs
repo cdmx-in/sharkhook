@@ -19,6 +19,7 @@ mod mcp;
 mod pcap;
 mod proto;
 mod proxy;
+mod saved;
 mod scope;
 mod send;
 mod store;
@@ -64,7 +65,8 @@ Attack and automate:
 
 Where apps connect (window, run, browser and android):
   --listen ADDR                 The HTTP, HTTPS and SOCKS5 proxy. Normally 127.0.0.1:8080, or any free port
-                                for browser. 'none' leaves it out
+                                for browser. 'none' leaves it out. The window keeps the listeners you set up in
+                                it for next time, unless you name some here
   --tcp PORT=HOST:PORT          Pass TCP connections on to one server
   --tls PORT=HOST:PORT          The same, and decrypt TLS on the way
   --udp PORT=HOST:PORT          Pass UDP datagrams on to one server
@@ -130,6 +132,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<dyn Er
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{a} needs a value after it. See: sharkhook --help"));
         match a.as_str() {
+            "--listen" if o.listen.is_some() => o.forwards.push((value()?, Mode::Http)),
             "--listen" => o.listen = Some(value()?),
             "--tcp" | "--tls" | "--udp" => {
                 let (listen, target) = forward_spec(&value()?, a == "--tls")?;
@@ -316,12 +319,18 @@ fn command(o: Options) -> Result<(), Box<dyn Error>> {
         "" => {
             let proxy = open_proxy(&o)?;
             let _inside = runtime.enter();
-            // A port in use is shown in the window instead of closing it.
-            let problem = start(&proxy, o.listen.as_deref(), o.forwards).err().map(|e| e.to_string());
+            // Listeners named here are for this run. Otherwise the window has those it was left with.
+            // Either way a port in use is shown in the window instead of closing it.
+            let (saved, problem) = if o.listen.is_none() && o.forwards.is_empty() {
+                let (saved, problem) = saved::Saved::restore(home()?.join("listeners"), &proxy);
+                (Some(saved), problem)
+            } else {
+                (None, start(&proxy, o.listen.as_deref(), o.forwards).err().map(|e| e.to_string()))
+            };
             let android = Arc::new(android::Android::new(&home()?));
             let _put_back = android::PutBack(android.clone());
             let problem = problem.or_else(|| android.left_behind());
-            gui::run(proxy, android, runtime.handle().clone(), home()?, problem)?;
+            gui::run(proxy, android, runtime.handle().clone(), home()?, saved, problem)?;
         }
         "browser" if o.download => runtime.block_on(async {
             let offer = browser::lookup().await?;
