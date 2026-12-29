@@ -67,8 +67,11 @@ fn short_id(key: &KeyPair) -> String {
 }
 
 /// Written beside it and renamed over it, so that `path` never holds half a file. For this user only.
-pub fn replace(path: &Path, text: &str) -> io::Result<()> {
-    let new = path.with_extension("new");
+pub(crate) fn replace(path: &Path, text: &str) -> io::Result<()> {
+    // Named after the whole file name and this process: `ca.key` and `ca.pem`, or two processes, never share it.
+    let mut new = path.as_os_str().to_owned();
+    new.push(format!(".{}.new", std::process::id()));
+    let new = PathBuf::from(new);
     let _ = fs::remove_file(&new);
     let mut file = crate::store::private_file().write(true).create_new(true).open(&new)?;
     file.write_all(text.as_bytes())?;

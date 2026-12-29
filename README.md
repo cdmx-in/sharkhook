@@ -136,8 +136,9 @@ flag makes this browser, and nothing else on your system, accept certificates fr
   or port**: this machine only, all interfaces or one address. If the new place cannot be used, it stays where it was.
   The square button removes it. Beyond this machine, others on your network can use it.
 - The window starts with the listeners you left it with (kept in `~/.sharkhook/listeners`). If the proxy's port is in
-  use by then, it says so and takes a free one for now. With `--listen`, `--tcp` and the like on the command line, it
-  starts those instead and leaves the kept ones alone.
+  use by then, it says so and takes a free one for now. One that cannot start is listed as not started, and tried again
+  each time, until you remove it. With `--listen`, `--tcp` and the like on the command line, it starts those instead and
+  leaves the kept ones alone.
 - The sun or moon at the top right switches between dark, light and the colours of your system.
 - In a small window the list and the details take turns, and the buttons move into a menu.
 
@@ -333,8 +334,8 @@ on, messages in that direction wait in the window. The other direction goes on.
 - The flow keeps what was sent, not what arrived, and its line says `edited` or `messages dropped`. A flow marked
   `not all held` had data that was passed on without waiting (see Limits).
 
-Switching off, or stopping the listener, forwards what waits, unchanged. When a connection breaks, its held messages
-go away.
+Switching off, stopping the listener, or moving a UDP one, forwards what waits, unchanged. When a connection breaks,
+its held messages go away.
 
 </details>
 

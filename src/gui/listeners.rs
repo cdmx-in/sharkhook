@@ -10,7 +10,7 @@ use super::{
     theme::{colors, icon, strong, tint},
     widgets::{Look, Tone, button, cell, item, menu, select, soft, switch, tag},
 };
-use crate::{android::Android, intercept::Framing, proxy::Listening};
+use crate::{android::Android, intercept::Framing, proxy::Listening, saved::Saved};
 
 const ROW: f32 = 38.0;
 const HOLD_UP: &str = "Hold \u{e092}";
@@ -37,6 +37,27 @@ fn leads_to(l: &Listening) -> String {
     }
 }
 
+/// The kind, address and destination of an option line, for a listener that is not running.
+fn described(line: &str) -> (&'static str, &str, String) {
+    let (flag, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let (at, to) = rest.split_once('=').unwrap_or((rest, ""));
+    let kind = match flag {
+        "--listen" => "HTTP",
+        "--tcp" => "TCP",
+        "--tls" => "TLS",
+        "--udp" => "UDP",
+        "--dns" => "DNS",
+        _ => "Transparent",
+    };
+    let to = match kind {
+        "HTTP" => "The proxy".into(),
+        "DNS" => "DNS answers".into(),
+        "Transparent" => "Transparent".into(),
+        kind => format!("{to} over {kind}"),
+    };
+    (kind, at, to)
+}
+
 /// What a click on a listener's address offers. Returns true when the address is to be changed.
 pub fn address_menu(response: &Response, app: &App, addr: SocketAddr) -> bool {
     let mut change = false;
@@ -53,6 +74,7 @@ pub fn address_menu(response: &Response, app: &App, addr: SocketAddr) -> bool {
 /// Returns the form to add or change one when the user asks for it, and whether the Android dialog has something
 /// to say.
 pub fn show(ui: &mut Ui, app: &App) -> (Option<Form>, bool) {
+    let idle = app.saved.as_ref().map(Saved::idle).unwrap_or_default();
     let row = |l: &Listening| (l.addr, l.udp, l.kind, leads_to(l), l.rules.clone());
     let all: Vec<_> = app.proxy.listening.lock().unwrap().iter().map(row).collect();
     let (mut form, mut android) = (None, false);
@@ -67,7 +89,7 @@ pub fn show(ui: &mut Ui, app: &App) -> (Option<Form>, bool) {
             }
         });
     });
-    if all.is_empty() {
+    if all.is_empty() && idle.is_empty() {
         soft(
             ui,
             "SharkHook is not listening anywhere, so no traffic can reach it. Start the proxy above, or add a listener.",
@@ -178,6 +200,36 @@ pub fn show(ui: &mut Ui, app: &App) -> (Option<Form>, bool) {
                     }
                     app.remember();
                     app.notices.say("listen", Tone::Info, format!("Stopped listening on {addr}."));
+                }
+            });
+            ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, tint(c.line, 0.6)));
+        }
+        for (n, line) in idle.iter().enumerate() {
+            let (rect, _) = ui.allocate_exact_size(vec2(width, ROW), Sense::hover());
+            let [at_address, at_to, _, _, at_framing, at_stop] = places(rect);
+            let (kind, at, to) = described(line);
+            let mut within = |place: Rect, add: &mut dyn FnMut(&mut Ui)| {
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                let id = ("idle", n, place.left() as i32);
+                ui.scope_builder(UiBuilder::new().max_rect(place).layout(layout).id_salt(id), |ui| add(ui));
+            };
+            within(at_address, &mut |ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                ui.label(RichText::new(kind_icon(kind)).color(c.soft));
+                ui.add(egui::Label::new(RichText::new(at).monospace().color(c.soft)).truncate());
+            });
+            within(at_to.union(at_framing), &mut |ui| {
+                let hint = "It could not listen there. It is tried again at every start until you remove it.";
+                tag(ui, c.warn, "Not started").on_hover_text(hint);
+                ui.add(egui::Label::new(&to).truncate());
+            });
+            within(at_stop, &mut |ui| {
+                if button(ui, Look::Quiet, icon::STOP, "").on_hover_text("Remove it").clicked()
+                    && let Some(saved) = &app.saved
+                {
+                    saved.forget(line);
+                    app.remember();
+                    app.notices.say("listen", Tone::Info, format!("Removed {at}."));
                 }
             });
             ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, tint(c.line, 0.6)));

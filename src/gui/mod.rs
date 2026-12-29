@@ -246,6 +246,16 @@ const THEMES: [(ThemePreference, &str, &str, &str); 3] = [
     (ThemePreference::Dark, "dark", icon::MOON, "Night watch (dark)"),
 ];
 
+/// Where the proxy starts: where it last was, or the usual address. Of an address that was open to the network only the
+/// port is taken again, for opening it is the user's to choose.
+fn start_at(was: Option<SocketAddr>) -> String {
+    match was {
+        Some(a) if a.ip().to_canonical().is_loopback() => a.to_string(),
+        Some(a) => format!("127.0.0.1:{}", a.port()),
+        None => DEFAULT_LISTEN.into(),
+    }
+}
+
 impl App {
     fn hand(&self, what: Hand) {
         self.handed.borrow_mut().push(what);
@@ -273,14 +283,15 @@ impl App {
         if let Some(saved) = &self.saved
             && let Err(e) = saved.save(&self.proxy)
         {
-            self.notices.say("listen", Tone::Bad, format!("The listeners could not be saved for next time: {e}"));
+            // Its own place: what is said next about the listener would otherwise hide it.
+            self.notices.say("keep", Tone::Bad, format!("The listeners could not be saved for next time: {e}"));
         }
     }
 
     fn start_proxy(&self, was: Option<SocketAddr>) {
         let _inside = self.runtime.enter();
         // Where apps already look for it, or any free port when that one is taken.
-        let usual = was.map_or(DEFAULT_LISTEN.into(), |a| a.to_string());
+        let usual = start_at(was);
         let started = self.proxy.listen(&usual, Mode::Http).or_else(|_| self.proxy.listen("127.0.0.1:0", Mode::Http));
         match started {
             Ok(addr) => self.notices.say("listen", Tone::Good, format!("The proxy is listening on {addr}.")),
@@ -918,7 +929,8 @@ impl Gui {
         let listeners =
             egui::Frame::new().fill(c.panel).inner_margin(Margin { left: 14, right: 14, top: 8, bottom: 0 });
         let most = (size.y * 0.45).max(110.0);
-        let count = self.app.proxy.listening.lock().unwrap().len().max(1) as f32;
+        let idle = self.app.saved.as_ref().map_or(0, |s| s.idle().len());
+        let count = (self.app.proxy.listening.lock().unwrap().len() + idle).max(1) as f32;
         let height = self.listeners_height.unwrap_or(92.0 + 38.0 * count).clamp(100.0, most);
         let shown = proxy
             .then(|| {
@@ -1277,6 +1289,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_switch_does_not_open_an_address_to_the_network_again() {
+        let at = |s: &str| start_at(Some(s.parse().unwrap()));
+        assert_eq!(at("127.0.0.1:9000"), "127.0.0.1:9000");
+        assert_eq!(at("[::1]:9000"), "[::1]:9000");
+        for open in ["0.0.0.0:9000", "[::]:9000", "192.168.1.5:9000"] {
+            assert_eq!(at(open), "127.0.0.1:9000", "{open}");
+        }
+        assert_eq!(start_at(None), DEFAULT_LISTEN);
+    }
+
     /// Every screen and dialog, from the smallest window to a large one.
     #[test]
     fn text_fits_and_the_window_rests() {
@@ -1364,6 +1387,19 @@ mod tests {
         rig.check("welcome", &mut wrong);
         rig.gui.listeners_open = Some(true);
         rig.check("listeners", &mut wrong);
+        {
+            // And some that could not start.
+            let _inside = rig._runtime.enter();
+            let file = rig.gui.app.home.join("listeners");
+            let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = taken.local_addr().unwrap();
+            let lines = format!("--listen {at}\n--tcp {at}=a-long-server-name.internal.example.com:5432\n");
+            std::fs::write(&file, lines).unwrap();
+            let proxy = rig.gui.app.proxy.clone();
+            rig.gui.app.saved = Some(Saved::restore(file, &proxy).0);
+        }
+        rig.check("listeners that did not start", &mut wrong);
+        rig.gui.app.saved = None;
         rig.gui.listeners_open = None;
         rig.gui.inside = false;
         rig.check("empty list", &mut wrong);

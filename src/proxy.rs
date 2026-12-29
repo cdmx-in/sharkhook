@@ -5,7 +5,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -14,7 +14,7 @@ use tokio::{
         WriteHalf,
     },
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::AbortHandle,
     time::timeout,
 };
@@ -439,7 +439,13 @@ impl Proxy {
             let this = all.iter().find(|l| l.addr == from && l.udp == udp);
             let dns = this.ok_or_else(|| bad("that listener has stopped"))?.kind == "DNS";
             let mine = all.iter().filter(|l| l.addr == from && (l.udp == udp || dns && l.kind == "DNS"));
-            (dns, mine.map(|l| (l.mode.clone(), l.rules.clone())).collect::<Vec<_>>())
+            // A UDP listener's sessions end with it: the new one takes its settings and gets switches of its own,
+            // so that what the old ones hold can be sent on.
+            let rules = |l: &Listening| match l.udp {
+                true => Arc::new(watch::Sender::new(*l.rules.borrow())),
+                false => l.rules.clone(),
+            };
+            (dns, mine.map(|l| (l.mode.clone(), rules(l))).collect::<Vec<_>>())
         };
         if to == from {
             return Ok(from);
@@ -461,15 +467,19 @@ impl Proxy {
             }
             Ok(new)
         };
-        // A port that was just let go can take a moment to be free.
+        // A port that was just let go can take a moment to be free. A DNS query that is still being asked keeps it
+        // for as long as that takes.
+        let wait = if udp || dns { crate::dns::PATIENCE + Duration::from_secs(1) } else { Duration::from_millis(500) };
         let soon = |at| {
-            for _ in 0..50 {
+            let end = Instant::now() + wait;
+            loop {
                 match open(at) {
-                    Err(e) if e.kind() == io::ErrorKind::AddrInUse => std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < end => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     done => return done,
                 }
             }
-            open(at)
         };
         // Takes the old ones off the list, and says where they were.
         let close = || {
@@ -479,6 +489,10 @@ impl Proxy {
             all.retain(|l| {
                 let this = mine(l);
                 if this {
+                    if l.udp {
+                        // As in `stop`. A datagram that is held keeps the socket until it is sent.
+                        l.rules.send_replace(Rules::default());
+                    }
                     l.task.abort();
                 }
                 !this
@@ -1415,6 +1429,52 @@ mod tests {
         assert_eq!(halves, [true, false]);
         assert_eq!(proxy.listening.lock().unwrap().len(), 4);
         assert!(up(second));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The old socket is still in use for a while: the move waits for it, and the listener is not lost.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listener_that_is_busy_moves_on_its_own_port() {
+        use std::net::UdpSocket as Udp;
+        let dir = std::env::temp_dir().join(format!("sharkhook-busy-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _inside = runtime.enter();
+        let local = || {
+            let socket = Udp::bind("127.0.0.1:0").unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            socket
+        };
+        let (server, client) = (local(), local());
+        // The same port written another way: the old socket has to be let go first.
+        let again = |at: SocketAddr| -> SocketAddr { format!("[::ffff:127.0.0.1]:{}", at.port()).parse().unwrap() };
+        let mut buf = [0; 512];
+
+        // A DNS query waiting on a server that never answers.
+        proxy.names.lock().unwrap().upstream = Some(server.local_addr().unwrap());
+        let dns = proxy.listen("127.0.0.1:0", Mode::Dns { udp: true }).unwrap();
+        let query = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x01a\x04test\0\0\x01\0\x01";
+        client.send_to(query, dns).unwrap();
+        server.recv_from(&mut buf).unwrap();
+        assert_eq!(proxy.rebind(dns, true, again(dns)).unwrap(), again(dns));
+
+        // A datagram that is held: it is sent on, and the listener goes on holding.
+        let spec = format!("0={}", server.local_addr().unwrap());
+        let to = forward_spec(&spec, false).unwrap().1;
+        let at = proxy.listen("127.0.0.1:0", Mode::Udp(to)).unwrap();
+        let switch = |at| proxy.listening.lock().unwrap().iter().find(|l| l.addr == at).unwrap().rules.clone();
+        switch(at).send_replace(Rules { from_client: true, ..Rules::default() });
+        client.send_to(b"held", at).unwrap();
+        let held = (0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            proxy.messages.with(|waiting| !waiting.is_empty())
+        });
+        assert!(held, "the datagram was not held");
+        assert_eq!(proxy.rebind(at, true, again(at)).unwrap(), again(at));
+        let n = server.recv_from(&mut buf).unwrap().0;
+        assert_eq!(&buf[..n], b"held");
+        assert!(switch(again(at)).borrow().from_client);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

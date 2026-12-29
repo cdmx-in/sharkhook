@@ -26,6 +26,7 @@ use crate::{
     dns::plain,
     proxy::{Mode, forward_spec},
     replace::{MAX_RULES, MAX_TEXT, PARTS, Part, Rule},
+    saved,
     scope::Scope,
     store::{changed, warn},
     transparent,
@@ -351,7 +352,15 @@ impl Form {
         // A captured device goes on pointing at the old port.
         let captured = Some(from) == app.proxy.http_addr() && app.android.serials() != Some(Vec::new());
         let _inside = app.runtime.enter();
-        let now = app.proxy.rebind(from, udp, to).map_err(|e| format!("Could not listen on {to}: {e}."))?;
+        let now = saved::rebind(app.saved.as_ref(), &app.proxy, from, udp, to).map_err(|e| {
+            if app.proxy.listening.lock().unwrap().iter().any(|l| l.addr == from && l.udp == udp) {
+                return format!("Could not listen on {to}: {e}.");
+            }
+            if captured {
+                app.adb(android::Android::stop);
+            }
+            format!("Could not listen on {to}, and {from} could not be taken back ({e}), so that listener has stopped.")
+        })?;
         if now == from {
             return Ok(format!("Still listening on {now}."));
         }
