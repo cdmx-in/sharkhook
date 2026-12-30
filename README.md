@@ -49,6 +49,7 @@ and Windows, with a window and a command line.
 | <img src="docs/art/resend.svg" width="20" height="20" alt="" align="top"> | **Repeater** | Change a request, send it, read the answer, as often as you like. Redirects are followed, the app's session cookies are added so that requests are logged in, and each tab keeps its history. |
 | <img src="docs/art/forward.svg" width="20" height="20" alt="" align="top"> | **Intruder** | Send one request many times with payloads in marked places, and sort the answers to find the odd one. [How](docs/intruder.md) |
 | <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Decoder and Comparer** | Encode, decode and hash in steps; see two messages line by line. |
+| <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Parameters** | Find the parameters, headers and cookies your app reads but its own requests do not show, such as a forgotten debug switch. [How](#parameters) |
 | <img src="docs/art/cli.svg" width="20" height="20" alt="" align="top"> | **For AI assistants** | `sharkhook mcp` lets an assistant read the flows and send requests, to the hosts you allow. [How](docs/intruder.md#ai-assistants-mcp) |
 | <img src="docs/art/export.svg" width="20" height="20" alt="" align="top"> | **Export to `.pcap`** | Open the decrypted traffic in other packet tools. |
 
@@ -105,8 +106,8 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 
 ## <img src="docs/art/window.svg" width="24" height="24" alt="" align="top"> The window
 
-- The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder** and **Comparer**. Right-click a
-  flow to send it to one, or to copy it as a `curl` command.
+- The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder**, **Comparer** and **Parameters**.
+  Right-click a flow to send it to one, or to copy it as a `curl` command.
 - The **Proxy** switch turns recording off and on. Off, traffic passes straight through: nothing is decrypted,
   recorded or held, and the test browser keeps working. A connection that was being decrypted, or is a WebSocket, is
   closed, and the app's next one passes untouched.
@@ -172,6 +173,33 @@ curl --socks5-hostname 127.0.0.1:8080 --cacert "$(sharkhook ca)" https://example
 TLS is decrypted and HTTP is read as usual; everything else is recorded as a stream. UDP (`UDP ASSOCIATE`) works
 too: each server a client talks to becomes one flow. Let the app send host names (`socks5h`) if it can. If it
 connects by address, flows show the name from the TLS handshake, or the address when there is none.
+
+</details>
+
+<a name="parameters"></a>
+<details>
+<summary><img src="docs/art/what.svg" width="20" height="20" alt="" align="top">&nbsp; <b>Parameters</b>: find what your app reads and does not show</summary>
+<br>
+
+Feature flags, debug switches and what is left of removed features often work long after the last page that used them
+is gone. To look for them, right-click a web request and choose **Find parameters**, then press **Start**.
+
+SharkHook sends that request again and again, one at a time, each time with one more common name in it: in the query,
+in a form or JSON body, as a cookie or as a header. It lists the names that change the status, the redirect or the
+body, compared with what a made-up name gets in the same place. The round button beside a name sends that request to Repeater, so you can see why.
+
+- **Only test systems you own or are allowed to test.** It only sends to addresses that a line of your **Scope** names,
+  and only after you press **Start**. **Stop** ends it at once.
+- A search is about 600 requests, or 1,100 with a form or JSON body, and never more than 2,000. It sends 10 a second unless
+  you choose otherwise, 50 at most.
+- What the request does, it does each time. A `POST` that places an order places hundreds, and an app may keep what was
+  added, so use test data.
+- Times, dates and long random values in an answer are not compared. If the same request gets different answers anyway,
+  words with digits in them are left out too, and then the whole body; the window says so.
+- Each name is set to `1`. Try `true` as well: some apps only take that. The list is short and has common names only, so
+  finding nothing does not prove that there is nothing.
+- Search the app itself, not through a shared cache: that may hide what a header does, or keep a changed answer for
+  others.
 
 </details>
 

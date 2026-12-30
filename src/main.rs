@@ -10,6 +10,7 @@ mod ca;
 mod codec;
 mod cookies;
 mod decode;
+mod discover;
 mod dissect;
 mod dns;
 mod gui;

@@ -7,6 +7,7 @@ mod dialogs;
 mod held;
 mod listeners;
 mod message;
+mod params;
 mod repeater;
 mod table;
 mod theme;
@@ -81,14 +82,16 @@ pub enum Tool {
     Intruder,
     Decoder,
     Comparer,
+    Params,
 }
 
-const TOOLS: [(Tool, &str, &str); 5] = [
+const TOOLS: [(Tool, &str, &str); 6] = [
     (Tool::Proxy, icon::WAVES, "Proxy"),
     (Tool::Repeater, icon::RESEND, "Repeater"),
     (Tool::Intruder, icon::START, "Intruder"),
     (Tool::Decoder, icon::HEX, "Decoder"),
     (Tool::Comparer, icon::UDP, "Comparer"),
+    (Tool::Params, icon::SEARCH, "Parameters"),
 ];
 
 impl Tool {
@@ -99,6 +102,7 @@ impl Tool {
             Tool::Intruder => c.warn,
             Tool::Decoder => c.mark,
             Tool::Comparer => c.good,
+            Tool::Params => c.find,
         }
     }
 }
@@ -110,6 +114,7 @@ pub enum Hand {
     Decoder(Vec<u8>),
     /// A name for it and the message.
     Comparer(String, Vec<u8>),
+    Params(Target, Vec<u8>),
 }
 
 struct Gui {
@@ -119,6 +124,7 @@ struct Gui {
     intruder: attack::Intruder,
     decoder: tools::Decoder,
     comparer: tools::Comparer,
+    params: params::Params,
     table: Table,
     detail: Detail,
     held: Held,
@@ -445,6 +451,7 @@ impl Gui {
             intruder: attack::Intruder::default(),
             decoder: tools::Decoder::default(),
             comparer: tools::Comparer::default(),
+            params: params::Params::default(),
             table: Table::default(),
             detail: Detail::default(),
             held: Held::default(),
@@ -472,13 +479,13 @@ impl Gui {
         ui.horizontal(|ui| {
             let (mark, _) = ui.allocate_exact_size(vec2(26.0, 36.0), egui::Sense::hover());
             theme::paint_hook(ui.painter(), mark.center(), 24.0, c.accent);
-            if width > 840.0 {
+            if width > 990.0 {
                 ui.label(strong("SharkHook").size(16.0));
                 ui.add_space(8.0);
             }
             ui.spacing_mut().item_spacing.x = 2.0;
             for (tool, icon, name) in TOOLS {
-                let text = if width < 680.0 { "" } else { name };
+                let text = if width < 740.0 { "" } else { name };
                 let count = if tool == Tool::Proxy { waiting } else { 0 };
                 let color = if count > 0 { c.hold } else { tool.color(c) };
                 let response = widgets::tool(ui, self.tool == tool, color, icon, text, count);
@@ -731,6 +738,7 @@ impl Gui {
         match tool {
             Tool::Repeater if flow.is_http() => self.app.hand(Hand::Repeater(target, request)),
             Tool::Intruder if flow.is_http() => self.app.hand(Hand::Intruder(target, request)),
+            Tool::Params if flow.is_http() => self.app.hand(Hand::Params(target, request)),
             Tool::Decoder => self.app.hand(Hand::Decoder(request)),
             Tool::Comparer => {
                 let name = format!("Flow {id}");
@@ -771,6 +779,13 @@ impl Gui {
                     }
                     self.app.notices.clear("hand");
                     Tool::Comparer
+                }
+                Hand::Params(target, request) => {
+                    if let Err(why) = self.params.add(&target, request) {
+                        self.app.notices.say("hand", Tone::Bad, why);
+                        continue;
+                    }
+                    Tool::Params
                 }
             };
             ctx.request_repaint();
@@ -977,6 +992,7 @@ impl Gui {
                 Tool::Intruder => self.intruder.show(ui, &self.app),
                 Tool::Decoder => self.decoder.show(ui, &self.app),
                 Tool::Comparer => self.comparer.show(ui),
+                Tool::Params => self.params.show(ui, &self.app),
             }
         });
         if let Some(rect) = edge
@@ -1469,6 +1485,17 @@ mod tests {
         rig.gui.comparer.example();
         rig.gui.tool = Tool::Comparer;
         rig.check("comparer", &mut wrong);
+        rig.gui.give(Tool::Params, post);
+        rig.settle();
+        assert_eq!(rig.gui.tool, Tool::Params);
+        rig.check("parameters, not in scope", &mut wrong);
+        rig.gui.app.change_scope(|s| s.set("api.example.com"));
+        rig.check("parameters setup", &mut wrong);
+        for problem in ["", "At \"debug\" the app began to answer every request in another way, so the search ended."] {
+            rig.gui.params.example(problem);
+            rig.check("parameters results", &mut wrong);
+        }
+        rig.gui.app.change_scope(|s| s.set(""));
         rig.gui.give(Tool::Repeater, post);
         rig.settle();
         assert_eq!(rig.gui.tool, Tool::Repeater, "what is handed over opens its tool");
