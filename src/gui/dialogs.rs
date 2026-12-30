@@ -13,6 +13,7 @@ use eframe::egui::{self, Align, Context, Layout, RichText, ScrollArea, Sense, St
 use super::{
     App,
     listeners::kind_icon,
+    shortcuts::Command,
     table::{day_and_clock, thousands},
     theme::{colors, icon, mono, strong, tint},
     widgets::{
@@ -43,6 +44,8 @@ pub enum Dialog {
     Logs,
     Cookies,
     Replace,
+    /// The command being listened for a new key, if one is.
+    Shortcuts(Option<Command>),
 }
 
 /// How far making a new certificate has got. It takes two presses.
@@ -704,18 +707,23 @@ fn android_device(ui: &mut Ui, app: &App, devices: &Devices, close_anyway: &mut 
     }
 }
 
-fn help(ui: &mut Ui) {
+fn help(ui: &mut Ui, app: &App) {
+    let search = app.format_shortcut(Command::FocusSearch);
+    let give =
+        format!("{}, {}", app.format_shortcut(Command::GiveRepeater), app.format_shortcut(Command::GiveIntruder));
+    let send = format!("{}, {}", app.format_shortcut(Command::ForwardHeld), app.format_shortcut(Command::SendRepeater));
+    let f1 = app.format_shortcut(Command::Help);
     for (keys, what) in [
         ("Up, Down", "Move through the flows"),
         ("Page up, Page down", "Move a page at a time"),
         ("Home, End", "First and last flow"),
         ("Enter", "Look inside the chosen flow, in a narrow window"),
-        ("Ctrl+F", "Search the flows"),
-        ("Ctrl+R, Ctrl+I", "Send the chosen flow to Repeater or Intruder"),
-        ("Ctrl+Enter", "Forward what is held, or send from Repeater"),
+        (search.as_str(), "Search the flows"),
+        (give.as_str(), "Send the chosen flow to Repeater or Intruder"),
+        (send.as_str(), "Forward what is held, or send from Repeater"),
         ("Esc", "Close a dialog, go back, or clear the search"),
         ("Ctrl+Plus, Ctrl+Minus", "Make everything larger or smaller"),
-        ("F1", "This page"),
+        (f1.as_str(), "This page"),
     ] {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(190.0, 22.0), egui::Sense::hover());
@@ -724,6 +732,7 @@ fn help(ui: &mut Ui) {
             ui.add(egui::Label::new(what).wrap());
         });
     }
+    soft(ui, "These can be changed: see Shortcuts.");
     ui.add_space(6.0);
     let c = colors(ui).info;
     callout(
@@ -733,6 +742,38 @@ fn help(ui: &mut Ui) {
         "Only test systems you own or are allowed to test. What SharkHook keeps can hold passwords and cookies, so look after its folder.",
     );
     soft(ui, format!("SharkHook {}", env!("CARGO_PKG_VERSION")));
+}
+
+/// Changing the app's own keyboard shortcuts. `listening` is the command waiting for a new key, if one is.
+fn shortcuts(ui: &mut Ui, app: &App, listening: &mut Option<Command>) -> bool {
+    soft(ui, "Only the app's own commands. Moving through the list and editing text keep their own keys.");
+    ui.add_space(4.0);
+    for cmd in Command::ALL {
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(cmd.label()).wrap());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, Look::Quiet, icon::CLOSE, "").on_hover_text("Back to the default").clicked() {
+                    app.reset_shortcut(cmd);
+                }
+                let now = *listening == Some(cmd);
+                let text = if now { "Press keys…".to_string() } else { app.format_shortcut(cmd) };
+                let tip = if now { "Esc to leave it as it was" } else { "Click, then press the new keys" };
+                if choice(ui, now, icon::KEYBOARD, &text).on_hover_text(tip).clicked() {
+                    *listening = Some(cmd);
+                }
+            });
+        });
+    }
+    let (mut done, mut reset_all) = (false, false);
+    footer(ui, |ui| {
+        done = button(ui, Look::Primary, icon::CHECK, "Done").clicked();
+        reset_all = button(ui, Look::Plain, icon::DROP, "Reset all").clicked();
+    });
+    if reset_all {
+        app.reset_all_shortcuts();
+        *listening = None;
+    }
+    done
 }
 
 fn browser(ui: &mut Ui, app: &App, offer: &Offer) -> bool {
@@ -987,11 +1028,14 @@ pub fn show(ctx: &Context, app: &App, open: &mut Dialog, devices: &Devices, clos
         Dialog::Browser(offer) => {
             dialog(ctx, "browser", icon::BROWSER, "Get a test browser", 460.0, |ui| browser(ui, app, offer))
         }
-        Dialog::Help => dialog(ctx, "help", icon::KEYBOARD, "Keys and help", 500.0, |ui| (help(ui), false).1),
+        Dialog::Help => dialog(ctx, "help", icon::KEYBOARD, "Keys and help", 500.0, |ui| (help(ui, app), false).1),
         Dialog::Scope(typed) => dialog(ctx, "scope", icon::SCOPE, "Scope", 520.0, |ui| scope(ui, app, typed)),
         Dialog::Logs => dialog(ctx, "logs", icon::DROP, "Recorded traffic", 460.0, |ui| logs(ui, app)),
         Dialog::Cookies => dialog(ctx, "cookies", icon::COOKIE, "Session cookies", 560.0, |ui| cookies(ui, app)),
         Dialog::Replace => dialog(ctx, "replace", icon::REPLACE, "Match and replace", 560.0, |ui| replace(ui, app)),
+        Dialog::Shortcuts(listening) => {
+            dialog(ctx, "shortcuts", icon::KEYBOARD, "Keyboard shortcuts", 440.0, |ui| shortcuts(ui, app, listening))
+        }
     };
     if done || close {
         ctx.memory_mut(|m| m.stop_text_input());

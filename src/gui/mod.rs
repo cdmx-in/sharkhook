@@ -8,6 +8,7 @@ mod held;
 mod listeners;
 mod message;
 mod repeater;
+mod shortcuts;
 mod table;
 mod theme;
 mod tools;
@@ -24,8 +25,8 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Color32, Context, Id, Key, Layout, Margin, Modifiers, RichText, Stroke, ThemePreference, Ui,
-    UserAttentionType, ViewportCommand, vec2,
+    self, Align, Color32, Context, Id, Key, Layout, Margin, RichText, Stroke, ThemePreference, Ui, UserAttentionType,
+    ViewportCommand, vec2,
 };
 use tokio::runtime::Handle;
 
@@ -44,6 +45,7 @@ use detail::{Detail, Share, Start};
 use dialogs::{Devices, Dialog, Form, Renewal, Said};
 use held::Held;
 use message::Show;
+use shortcuts::{Bindings, Command};
 use table::{Picked, Table, thousands};
 use theme::{colors, icon, strong};
 use widgets::{Look, Notices, Tone, button, choice, field, grip, item, menu, since_shown, soft, switch};
@@ -71,6 +73,8 @@ struct App {
     handed: RefCell<Vec<Hand>>,
     /// Where the listeners are kept, unless the command line named them.
     saved: Option<Saved>,
+    /// The app's own command shortcuts, changed from their defaults.
+    bindings: Mutex<Bindings>,
 }
 
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
@@ -154,6 +158,7 @@ pub fn run(
 ) -> Result<(), eframe::Error> {
     #[cfg(windows)]
     hide_own_console();
+    let bindings = Mutex::new(Bindings::load(&home));
     let app = App {
         proxy,
         runtime,
@@ -165,6 +170,7 @@ pub fn run(
         android_text: Arc::default(),
         handed: RefCell::default(),
         saved,
+        bindings,
     };
     if let Some(problem) = problem {
         app.notices.say("start", Tone::Bad, problem);
@@ -275,6 +281,45 @@ impl App {
                     self.notices.say("theme", Tone::Bad, format!("The choice could not be saved for next time: {e}"));
                 }
             }
+        }
+    }
+
+    /// `cmd`'s shortcut, used up so it is not also seen elsewhere.
+    fn consume_shortcut(&self, ctx: &Context, cmd: Command) -> bool {
+        self.bindings.lock().unwrap().consume(ctx, cmd)
+    }
+
+    /// What is shown for `cmd`'s shortcut, such as "Ctrl+R".
+    fn format_shortcut(&self, cmd: Command) -> String {
+        self.bindings.lock().unwrap().format(cmd)
+    }
+
+    /// Changes `cmd`'s shortcut and keeps it for next time, unless another command already has it.
+    fn change_shortcut(&self, cmd: Command, shortcut: egui::KeyboardShortcut) {
+        let mut bindings = self.bindings.lock().unwrap();
+        match bindings.set(cmd, shortcut) {
+            Ok(()) => self.keep_shortcuts(&bindings),
+            Err(other) => {
+                self.notices.say("shortcuts", Tone::Bad, format!("{} already uses that key.", other.label()));
+            }
+        }
+    }
+
+    fn reset_shortcut(&self, cmd: Command) {
+        let mut bindings = self.bindings.lock().unwrap();
+        bindings.reset(cmd);
+        self.keep_shortcuts(&bindings);
+    }
+
+    fn reset_all_shortcuts(&self) {
+        let mut bindings = self.bindings.lock().unwrap();
+        bindings.reset_all();
+        self.keep_shortcuts(&bindings);
+    }
+
+    fn keep_shortcuts(&self, bindings: &Bindings) {
+        if let Err(e) = bindings.save(&self.home) {
+            self.notices.say("shortcuts", Tone::Bad, format!("The shortcuts could not be saved: {e}"));
         }
     }
 
@@ -600,8 +645,12 @@ impl Gui {
 
     /// The tools at the right, as buttons or in a menu.
     fn tools(&mut self, ui: &mut Ui, mut add: impl FnMut(&mut Ui, &str, &str, &str) -> bool) {
-        if add(ui, icon::HELP, "Keys and help", "Keys and help (F1)") {
+        let tip = format!("Keys and help ({})", self.app.format_shortcut(Command::Help));
+        if add(ui, icon::HELP, "Keys and help", &tip) {
             self.dialog = Some(Dialog::Help);
+        }
+        if add(ui, icon::KEYBOARD, "Shortcuts", "Change the keyboard shortcuts") {
+            self.dialog = Some(Dialog::Shortcuts(None));
         }
         if add(ui, icon::EXPORT, "Export", "Save all flows as a .pcap packet capture") {
             self.app.export();
@@ -803,22 +852,31 @@ impl Gui {
     }
 
     fn keys(&mut self, ctx: &Context, narrow: bool) {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+        // While a new shortcut is being captured, every other key is left alone (consumed below), even Help's.
+        let listening = if let Some(Dialog::Shortcuts(cmd)) = &self.dialog { *cmd } else { None };
+        if let Some(cmd) = listening {
+            if let Some(shortcut) = shortcuts::capture(ctx) {
+                self.app.change_shortcut(cmd, shortcut);
+                self.dialog = Some(Dialog::Shortcuts(None));
+            }
+            return;
+        }
+        if self.app.consume_shortcut(ctx, Command::Help) {
             self.dialog = Some(Dialog::Help);
         }
         if self.dialog.is_some() || egui::Popup::is_any_open(ctx) || self.tool != Tool::Proxy {
             return;
         }
         if let Some(id) = self.selected {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
+            if self.app.consume_shortcut(ctx, Command::GiveRepeater) {
                 self.give(Tool::Repeater, id);
             }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::I)) {
+            if self.app.consume_shortcut(ctx, Command::GiveIntruder) {
                 self.give(Tool::Intruder, id);
             }
         }
         let search = Id::new("search");
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+        if self.app.consume_shortcut(ctx, Command::FocusSearch) {
             self.inside = false;
             ctx.memory_mut(|m| m.request_focus(search));
         }
@@ -1010,7 +1068,7 @@ mod tests {
         replace::{PARTS, Part},
         store::{Flow, Store},
     };
-    use eframe::egui::{FontFamily, RawInput, Rect, Shape, epaint::ClippedShape, pos2};
+    use eframe::egui::{FontFamily, Modifiers, RawInput, Rect, Shape, epaint::ClippedShape, pos2};
 
     struct Rig {
         gui: Gui,
@@ -1048,6 +1106,7 @@ mod tests {
                 android_text: Arc::default(),
                 handed: RefCell::default(),
                 saved: None,
+                bindings: Mutex::new(Bindings::load(&home)),
             };
             let ctx = Context::default();
             theme::install(&ctx);
@@ -1497,6 +1556,8 @@ mod tests {
             Dialog::Scope(typed),
             Dialog::Logs,
             Dialog::Cookies,
+            Dialog::Shortcuts(None),
+            Dialog::Shortcuts(Some(Command::GiveRepeater)),
         ];
         let here = rig.gui.app.proxy.http_addr().unwrap();
         for dialog in rest.into_iter().chain(Form::each().chain(Form::changes(here)).map(Dialog::Listener)) {
