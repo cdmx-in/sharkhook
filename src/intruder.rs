@@ -6,17 +6,19 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
 use time::{Date, Month};
+use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::{
     codec::{self, Op},
     proxy::{Proxy, Target},
     send::{self, Scope},
     store::{changed, clean},
+    wire::Head,
 };
 
 pub const MARK: char = '§';
@@ -36,10 +38,11 @@ pub enum Attack {
     Ram,
     Pitchfork,
     Cluster,
+    Timing,
 }
 
 /// Each with its name in commands, its name on screen and what it does.
-pub const ATTACKS: [(Attack, &str, &str, &str); 4] = [
+pub const ATTACKS: [(Attack, &str, &str, &str); 5] = [
     (
         Attack::Sniper,
         "sniper",
@@ -54,13 +57,23 @@ pub const ATTACKS: [(Attack, &str, &str, &str); 4] = [
         "A list per position, moving together: first with first, second with second.",
     ),
     (Attack::Cluster, "cluster", "Cluster bomb", "A list per position. Every combination is tried."),
+    (
+        Attack::Timing,
+        "timing",
+        "Timing",
+        "One list, 2 to 50 payloads. Every request opens its own connection ahead of time, so the server meets \
+         the whole batch almost together: useful for seeing whether it handles overlapping requests safely.",
+    ),
 ];
+
+/// Timing holds open from this few connections to this many.
+pub const TIMING_RANGE: std::ops::RangeInclusive<u64> = 2..=50;
 
 impl Attack {
     /// How many lists it takes.
     pub fn lists(self, positions: usize) -> usize {
         match self {
-            Attack::Sniper | Attack::Ram => 1,
+            Attack::Sniper | Attack::Ram | Attack::Timing => 1,
             _ => positions.clamp(1, MAX_SETS),
         }
     }
@@ -717,10 +730,17 @@ impl Job {
         }
         let tries = match config.attack {
             Attack::Sniper => (lists[0].len() as u64).saturating_mul(count.max(1) as u64),
-            Attack::Ram => lists[0].len() as u64,
+            Attack::Ram | Attack::Timing => lists[0].len() as u64,
             Attack::Pitchfork => lists.iter().map(|l| l.len() as u64).min().unwrap_or(0),
             Attack::Cluster => lists.iter().fold(1_u64, |n, l| n.saturating_mul(l.len() as u64)),
         };
+        if config.attack == Attack::Timing && !TIMING_RANGE.contains(&tries) {
+            return Err(format!(
+                "Timing takes from {} to {} payloads, one connection for each",
+                TIMING_RANGE.start(),
+                TIMING_RANGE.end()
+            ));
+        }
         let total = tries.min(config.limit.min(MAX_REQUESTS)) + 1;
         let form = config.template.to_ascii_lowercase().contains("x-www-form-urlencoded");
         let cookie =
@@ -759,7 +779,7 @@ impl Job {
                     *slot = value(0, k % size);
                 }
             }
-            Attack::Ram => slots.iter_mut().for_each(|slot| *slot = value(0, k)),
+            Attack::Ram | Attack::Timing => slots.iter_mut().for_each(|slot| *slot = value(0, k)),
             Attack::Pitchfork => slots.iter_mut().enumerate().for_each(|(i, slot)| *slot = value(i, k)),
             Attack::Cluster => {
                 // The first list turns fastest.
@@ -794,24 +814,28 @@ impl Job {
         self.request(&self.slots(n))
     }
 
-    async fn one(&self, proxy: &Proxy, n: u64, kept: &mut send::Kept) {
-        let slots = self.slots(n);
-        let mut request = self.request(&slots);
-        // With the jar's cookies, unless a cookie is what is being tried.
-        if self.uses_jar {
-            request = proxy.with_cookies(&self.config.target, &request).unwrap_or(request);
+    /// `request`, with the jar's cookies unless a cookie is what is being tried.
+    fn with_cookies(&self, proxy: &Proxy, request: Vec<u8>) -> Vec<u8> {
+        if !self.uses_jar {
+            return request;
         }
-        let payloads = match self.config.attack {
+        proxy.with_cookies(&self.config.target, &request).unwrap_or(request)
+    }
+
+    /// The payloads request `n` was sent with, as shown next to its row.
+    fn payloads_of(&self, slots: &[Option<&str>]) -> Vec<String> {
+        match self.config.attack {
             // One payload says it all.
-            Attack::Sniper | Attack::Ram => slots.iter().flatten().take(1).map(|s| (*s).to_string()).collect(),
+            Attack::Sniper | Attack::Ram | Attack::Timing => {
+                slots.iter().flatten().take(1).map(|s| (*s).to_string()).collect()
+            }
             _ => slots.iter().flatten().map(|s| (*s).to_string()).collect(),
-        };
+        }
+    }
+
+    /// Turns what came back, or the error instead, into the row for request `n`.
+    fn row(&self, n: u64, payloads: Vec<String>, request: Vec<u8>, answer: Result<send::Answer, String>) -> Row {
         let mut row = Row { n, payloads, ..Row::default() };
-        let allowed = self.config.scope.as_ref().map_or(Ok(()), |s| s.check(&self.config.target, &request));
-        let answer = match allowed {
-            Ok(()) => proxy.send(&self.config.target, &request, kept, send::WAIT).await.map_err(|e| e.to_string()),
-            Err(why) => Err(why),
-        };
         match answer {
             Ok(answer) => {
                 (row.status, row.length, row.millis) = (answer.status, answer.bytes.len(), answer.millis);
@@ -831,8 +855,84 @@ impl Job {
         if self.kept.fetch_add(size, Ordering::Relaxed) + size > MAX_KEPT {
             (row.request, row.response) = Default::default();
         }
+        row
+    }
+
+    async fn one(&self, proxy: &Proxy, n: u64, kept: &mut send::Kept) {
+        let slots = self.slots(n);
+        let request = self.with_cookies(proxy, self.request(&slots));
+        let payloads = self.payloads_of(&slots);
+        let allowed = self.config.scope.as_ref().map_or(Ok(()), |s| s.check(&self.config.target, &request));
+        let answer = match allowed {
+            Ok(()) => proxy.send(&self.config.target, &request, kept, send::WAIT).await.map_err(|e| e.to_string()),
+            Err(why) => Err(why),
+        };
+        let row = self.row(n, payloads, request, answer);
         self.rows.lock().unwrap().push(row);
         changed();
+    }
+
+    /// Opens one connection per request ahead of time, writes everything but each request's last byte, then lets
+    /// every last byte go right after the other with nothing else in between: the usual way to have a server meet
+    /// a whole batch of requests almost together, to see whether it handles them safely.
+    async fn burst(&self, proxy: &Proxy) {
+        let mut opened = Vec::new();
+        for n in 1..self.total {
+            let slots = self.slots(n);
+            let request = self.with_cookies(proxy, self.request(&slots));
+            let payloads = self.payloads_of(&slots);
+            if let Err(why) = self.config.scope.as_ref().map_or(Ok(()), |s| s.check(&self.config.target, &request)) {
+                self.rows.lock().unwrap().push(self.row(n, payloads, request, Err(why)));
+                changed();
+                continue;
+            }
+            let alpn = vec![b"http/1.1".to_vec()];
+            match tokio::time::timeout(send::WAIT, proxy.connect(&self.config.target, alpn)).await {
+                Ok(Ok((io, _))) => opened.push((n, payloads, request, BufReader::with_capacity(32 * 1024, io))),
+                Ok(Err(e)) => {
+                    self.rows.lock().unwrap().push(self.row(n, payloads, request, Err(e.to_string())));
+                    changed();
+                }
+                Err(_) => {
+                    let row = self.row(n, payloads, request, Err("connection timed out".into()));
+                    self.rows.lock().unwrap().push(row);
+                    changed();
+                }
+            }
+        }
+        // Held back until every connection is ready for it: only this last, small write is left for the release.
+        let mut armed = Vec::new();
+        for (n, payloads, request, mut io) in opened {
+            let last = request.len().saturating_sub(1);
+            let ready = io.write_all(&request[..last]).await.and(io.flush().await);
+            match ready {
+                Ok(()) => armed.push((n, payloads, request, io)),
+                Err(e) => {
+                    self.rows.lock().unwrap().push(self.row(n, payloads, request, Err(e.to_string())));
+                    changed();
+                }
+            }
+        }
+        let released = Instant::now();
+        for (_, _, request, io) in &mut armed {
+            let last = request.len().saturating_sub(1);
+            let _ = io.write_all(&request[last..]).await;
+        }
+        let mut workers = tokio::task::JoinSet::new();
+        for (n, payloads, request, mut io) in armed {
+            let method = Head(request.iter().take(128).copied().collect()).method();
+            workers.spawn(async move {
+                let answer = send::read_answer(&mut io, &method, send::WAIT, released).await;
+                (n, payloads, request, answer)
+            });
+        }
+        while let Some(done) = workers.join_next().await {
+            if let Ok((n, payloads, request, answer)) = done {
+                let row = self.row(n, payloads, request, answer.map_err(|e| e.to_string()));
+                self.rows.lock().unwrap().push(row);
+                changed();
+            }
+        }
     }
 
     pub fn stop(&self) {
@@ -854,6 +954,12 @@ impl Job {
     /// Sends everything. The request without payloads goes first and alone.
     pub async fn run(self: Arc<Job>, proxy: Arc<Proxy>) {
         self.one(&proxy, 0, &mut None).await;
+        if self.config.attack == Attack::Timing {
+            self.burst(&proxy).await;
+            self.finished.store(true, Ordering::Relaxed);
+            changed();
+            return;
+        }
         self.next.store(1, Ordering::Relaxed);
         let mut workers = tokio::task::JoinSet::new();
         for _ in 0..self.config.threads.clamp(1, 50) {
@@ -1190,5 +1296,90 @@ mod tests {
             rows.len() as f64 / elapsed.as_secs_f64()
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A server that counts how many requests it has fully received but not yet answered, so a test can tell
+    /// whether a batch really reached it together: `peak` is the most that were ever inside at once.
+    async fn critical_section_server(peak: Arc<AtomicUsize>) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let inside = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = server.accept().await {
+                let (inside, peak) = (inside.clone(), peak.clone());
+                tokio::spawn(async move {
+                    // A real server reads until it has the whole request, however many packets that took.
+                    let mut got = Vec::new();
+                    let mut chunk = [0; 4096];
+                    loop {
+                        match tcp.read(&mut chunk).await {
+                            Ok(0) => return,
+                            Ok(n) => got.extend_from_slice(&chunk[..n]),
+                            Err(_) => return,
+                        }
+                        if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                    let answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
+                    let _ = tcp.write_all(answer).await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn timing_reaches_the_server_together_where_one_by_one_sending_does_not() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-timing-{}", std::process::id()));
+        let store = crate::store::Store::open(&dir).unwrap();
+        let proxy = Arc::new(Proxy::new(store, crate::ca::Ca::load_or_create(&dir).unwrap(), false));
+        let template = "GET / HTTP/1.1\nHost: a.test".to_string();
+
+        // Sent one by one, waiting for each answer before the next request: never more than one inside at once.
+        let peak = Arc::new(AtomicUsize::new(0));
+        let port = critical_section_server(peak.clone()).await;
+        let target = send::target(&format!("http://127.0.0.1:{port}")).unwrap();
+        let mut config = Config::new(target, template.clone());
+        config.sets[0].source = Source::Repeat(10);
+        config.threads = 1;
+        let job = Job::new(config).unwrap();
+        job.clone().run(proxy.clone()).await;
+        assert!(job.is_finished() && job.rows.lock().unwrap().iter().all(|r| r.error.is_empty()));
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "sent one by one, the server must never see two at once");
+
+        // Timing: every connection is opened and readied first, so the batch meets the server together.
+        let peak = Arc::new(AtomicUsize::new(0));
+        let port = critical_section_server(peak.clone()).await;
+        let target = send::target(&format!("http://127.0.0.1:{port}")).unwrap();
+        let mut config = Config::new(target, template);
+        config.attack = Attack::Timing;
+        config.sets[0].source = Source::Repeat(10);
+        let job = Job::new(config).unwrap();
+        job.clone().run(proxy.clone()).await;
+        let rows = job.rows.lock().unwrap().clone();
+        assert!(job.is_finished() && rows.len() == 11, "{}", rows.len());
+        assert!(rows.iter().all(|r| r.error.is_empty()), "{:?}", rows.iter().map(|r| &r.error).collect::<Vec<_>>());
+        assert!(peak.load(Ordering::SeqCst) > 1, "the batch must reach the server overlapping, not one by one");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn timing_takes_from_two_to_fifty_payloads() {
+        let make = |times| {
+            let mut config = Config::new(send::target("http://a.test").unwrap(), "GET / HTTP/1.1".into());
+            config.attack = Attack::Timing;
+            config.sets[0].source = Source::Repeat(times);
+            Job::new(config)
+        };
+        assert!(make(1).is_err() && make(51).is_err());
+        assert_eq!(make(2).unwrap().total, 3);
+        assert_eq!(make(50).unwrap().total, 51);
     }
 }
