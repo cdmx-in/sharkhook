@@ -15,6 +15,7 @@ mod dns;
 mod gui;
 mod intercept;
 mod intruder;
+mod map;
 mod mcp;
 mod pcap;
 mod proto;

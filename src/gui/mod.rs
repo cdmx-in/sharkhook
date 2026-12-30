@@ -6,6 +6,7 @@ mod detail;
 mod dialogs;
 mod held;
 mod listeners;
+mod map;
 mod message;
 mod repeater;
 mod table;
@@ -81,20 +82,22 @@ pub enum Tool {
     Intruder,
     Decoder,
     Comparer,
+    Map,
 }
 
-const TOOLS: [(Tool, &str, &str); 5] = [
+const TOOLS: [(Tool, &str, &str); 6] = [
     (Tool::Proxy, icon::WAVES, "Proxy"),
     (Tool::Repeater, icon::RESEND, "Repeater"),
     (Tool::Intruder, icon::START, "Intruder"),
     (Tool::Decoder, icon::HEX, "Decoder"),
     (Tool::Comparer, icon::UDP, "Comparer"),
+    (Tool::Map, icon::TREE, "Map"),
 ];
 
 impl Tool {
     fn color(self, c: &theme::Colors) -> Color32 {
         match self {
-            Tool::Proxy => c.accent,
+            Tool::Proxy | Tool::Map => c.accent,
             Tool::Repeater => c.info,
             Tool::Intruder => c.warn,
             Tool::Decoder => c.mark,
@@ -119,6 +122,7 @@ struct Gui {
     intruder: attack::Intruder,
     decoder: tools::Decoder,
     comparer: tools::Comparer,
+    map: map::Map,
     table: Table,
     detail: Detail,
     held: Held,
@@ -445,6 +449,7 @@ impl Gui {
             intruder: attack::Intruder::default(),
             decoder: tools::Decoder::default(),
             comparer: tools::Comparer::default(),
+            map: map::Map::default(),
             table: Table::default(),
             detail: Detail::default(),
             held: Held::default(),
@@ -977,6 +982,11 @@ impl Gui {
                 Tool::Intruder => self.intruder.show(ui, &self.app),
                 Tool::Decoder => self.decoder.show(ui, &self.app),
                 Tool::Comparer => self.comparer.show(ui),
+                Tool::Map => {
+                    if self.map.show(ui, &self.app) {
+                        self.open_scope();
+                    }
+                }
             }
         });
         if let Some(rect) = edge
@@ -1469,6 +1479,16 @@ mod tests {
         rig.gui.comparer.example();
         rig.gui.tool = Tool::Comparer;
         rig.check("comparer", &mut wrong);
+        rig.gui.tool = Tool::Map;
+        rig.check("map", &mut wrong);
+        rig.gui.app.change_scope(|s| s.set("api.example.com"));
+        rig.check("map of a server in scope", &mut wrong);
+        assert!(!rig.gui.map.has_asked(), "nothing is sent before the button is pressed");
+        for problem in ["", "The server asked for fewer requests (429), so this stopped"] {
+            rig.gui.map.example(problem);
+            rig.check("map with common paths", &mut wrong);
+        }
+        rig.gui.app.change_scope(|s| s.set(""));
         rig.gui.give(Tool::Repeater, post);
         rig.settle();
         assert_eq!(rig.gui.tool, Tool::Repeater, "what is handed over opens its tool");
