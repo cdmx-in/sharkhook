@@ -81,6 +81,8 @@ pub struct Colors {
     pub bad: Color32,
     /// Requests that change something.
     pub mark: Color32,
+    /// The Parameters tool.
+    pub find: Color32,
 }
 
 const fn rgb(hex: u32) -> Color32 {
@@ -102,6 +104,7 @@ const DARK: Colors = Colors {
     warn: rgb(0xE6C15C),
     bad: rgb(0xFF8577),
     mark: rgb(0xE39BDD),
+    find: rgb(0xB0A8F5),
 };
 
 const LIGHT: Colors = Colors {
@@ -119,6 +122,7 @@ const LIGHT: Colors = Colors {
     warn: rgb(0x765600),
     bad: rgb(0xAB2A27),
     mark: rgb(0x8D3285),
+    find: rgb(0x5A45AD),
 };
 
 pub fn colors(ui: &Ui) -> &'static Colors {
@@ -310,7 +314,7 @@ mod tests {
         };
         for c in [DARK, LIGHT] {
             for back in [c.bg, c.panel, c.raised, c.sunken] {
-                for text in [c.text, c.soft, c.accent, c.hold, c.good, c.info, c.warn, c.bad, c.mark] {
+                for text in [c.text, c.soft, c.accent, c.hold, c.good, c.info, c.warn, c.bad, c.mark, c.find] {
                     let (a, b) = (light(back), light(text));
                     let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
                     assert!(contrast >= 4.5, "{text:?} on {back:?}: {contrast}");
