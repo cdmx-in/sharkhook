@@ -49,6 +49,7 @@ and Windows, with a window and a command line.
 | <img src="docs/art/resend.svg" width="20" height="20" alt="" align="top"> | **Repeater** | Change a request, send it, read the answer, as often as you like. Redirects are followed, the app's session cookies are added so that requests are logged in, and each tab keeps its history. |
 | <img src="docs/art/forward.svg" width="20" height="20" alt="" align="top"> | **Intruder** | Send one request many times with payloads in marked places, and sort the answers to find the odd one. [How](docs/intruder.md) |
 | <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Decoder and Comparer** | Encode, decode and hash in steps; see two messages line by line. |
+| <img src="docs/art/hold.svg" width="20" height="20" alt="" align="top"> | **Tokens** | Read a JSON Web Token's header and claims. Offline, check it for `alg: none` and for a handful of placeholder signing secrets. Only on request, try a modified token against the server it came from. |
 | <img src="docs/art/cli.svg" width="20" height="20" alt="" align="top"> | **For AI assistants** | `sharkhook mcp` lets an assistant read the flows and send requests, to the hosts you allow. [How](docs/intruder.md#ai-assistants-mcp) |
 | <img src="docs/art/export.svg" width="20" height="20" alt="" align="top"> | **Export to `.pcap`** | Open the decrypted traffic in other packet tools. |
 
@@ -105,8 +106,8 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 
 ## <img src="docs/art/window.svg" width="24" height="24" alt="" align="top"> The window
 
-- The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder** and **Comparer**. Right-click a
-  flow to send it to one, or to copy it as a `curl` command.
+- The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder**, **Comparer** and **Tokens**.
+  Right-click a flow to send it to one, or to copy it as a `curl` command.
 - The **Proxy** switch turns recording off and on. Off, traffic passes straight through: nothing is decrypted,
   recorded or held, and the test browser keeps working. A connection that was being decrypted, or is a WebSocket, is
   closed, and the app's next one passes untouched.
@@ -130,6 +131,11 @@ flag makes this browser, and nothing else on your system, accept certificates fr
   browser closes.
 - **Hold requests** makes each request wait for you, all of them or only addresses with a certain text. What waits is
   orange, and nothing else is.
+- **Tokens** reads a JSON Web Token (pasted, or sent from a flow) and shows its header and claims as JSON. Offline,
+  with nothing sent, it flags a header that claims algorithm `none` and tries a short built-in list of common
+  placeholder secrets (`secret`, `changeme`, and the like) against the token's signature. A match only means a token
+  *could* have been made with that secret, not that the server accepts it: trying that is a separate, labelled step
+  that shows the exact request and needs its own click to send, and only goes to a host in your scope.
 - **Listeners**, at the bottom, are the addresses apps connect to. **Add a listener** covers another proxy and
   everything in the sections below: TCP, TLS, UDP, transparent and DNS.
 - To move a listener, click its address, there or in the chip beside the **Proxy** switch, and choose **Change address

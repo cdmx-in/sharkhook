@@ -10,6 +10,7 @@ mod message;
 mod repeater;
 mod table;
 mod theme;
+mod tokens;
 mod tools;
 mod widgets;
 
@@ -81,14 +82,16 @@ pub enum Tool {
     Intruder,
     Decoder,
     Comparer,
+    Tokens,
 }
 
-const TOOLS: [(Tool, &str, &str); 5] = [
+const TOOLS: [(Tool, &str, &str); 6] = [
     (Tool::Proxy, icon::WAVES, "Proxy"),
     (Tool::Repeater, icon::RESEND, "Repeater"),
     (Tool::Intruder, icon::START, "Intruder"),
     (Tool::Decoder, icon::HEX, "Decoder"),
     (Tool::Comparer, icon::UDP, "Comparer"),
+    (Tool::Tokens, icon::LOCK, "Tokens"),
 ];
 
 impl Tool {
@@ -99,6 +102,7 @@ impl Tool {
             Tool::Intruder => c.warn,
             Tool::Decoder => c.mark,
             Tool::Comparer => c.good,
+            Tool::Tokens => c.bad,
         }
     }
 }
@@ -110,6 +114,7 @@ pub enum Hand {
     Decoder(Vec<u8>),
     /// A name for it and the message.
     Comparer(String, Vec<u8>),
+    Tokens(Target, Vec<u8>),
 }
 
 struct Gui {
@@ -119,6 +124,7 @@ struct Gui {
     intruder: attack::Intruder,
     decoder: tools::Decoder,
     comparer: tools::Comparer,
+    tokens: tokens::Tokens,
     table: Table,
     detail: Detail,
     held: Held,
@@ -445,6 +451,7 @@ impl Gui {
             intruder: attack::Intruder::default(),
             decoder: tools::Decoder::default(),
             comparer: tools::Comparer::default(),
+            tokens: tokens::Tokens::default(),
             table: Table::default(),
             detail: Detail::default(),
             held: Held::default(),
@@ -732,6 +739,7 @@ impl Gui {
             Tool::Repeater if flow.is_http() => self.app.hand(Hand::Repeater(target, request)),
             Tool::Intruder if flow.is_http() => self.app.hand(Hand::Intruder(target, request)),
             Tool::Decoder => self.app.hand(Hand::Decoder(request)),
+            Tool::Tokens if flow.is_http() => self.app.hand(Hand::Tokens(target, request)),
             Tool::Comparer => {
                 let name = format!("Flow {id}");
                 // An answer is what usually differs.
@@ -762,6 +770,10 @@ impl Gui {
                 Hand::Decoder(bytes) => {
                     self.decoder.add(bytes);
                     Tool::Decoder
+                }
+                Hand::Tokens(target, request) => {
+                    self.tokens.add(target, request);
+                    Tool::Tokens
                 }
                 Hand::Comparer(name, message) => {
                     // The tool opens once both sides are there.
@@ -977,6 +989,7 @@ impl Gui {
                 Tool::Intruder => self.intruder.show(ui, &self.app),
                 Tool::Decoder => self.decoder.show(ui, &self.app),
                 Tool::Comparer => self.comparer.show(ui),
+                Tool::Tokens => self.tokens.show(ui, &self.app),
             }
         });
         if let Some(rect) = edge
@@ -1469,6 +1482,9 @@ mod tests {
         rig.gui.comparer.example();
         rig.gui.tool = Tool::Comparer;
         rig.check("comparer", &mut wrong);
+        rig.gui.tokens.example();
+        rig.gui.tool = Tool::Tokens;
+        rig.check("tokens", &mut wrong);
         rig.gui.give(Tool::Repeater, post);
         rig.settle();
         assert_eq!(rig.gui.tool, Tool::Repeater, "what is handed over opens its tool");
