@@ -1,7 +1,7 @@
 //! Everything that opens in the middle: adding a listener, the certificate, Android, the browser and help.
 
 #[cfg(windows)]
-use std::process::Command;
+use std::process::Command as Spawn;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
@@ -477,7 +477,7 @@ fn certificate(ui: &mut Ui, app: &App, renewal: &mut Renewal) {
         // By full path: a bare name is looked up next to this program first, often in Downloads.
         let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let certutil = std::path::PathBuf::from(windows).join(r"System32\certutil.exe");
-        match Command::new(certutil).args(["-user", "-addstore", "Root"]).arg(&app.proxy.ca.path).spawn() {
+        match Spawn::new(certutil).args(["-user", "-addstore", "Root"]).arg(&app.proxy.ca.path).spawn() {
             Ok(_) => app.notices.say("trust", Tone::Info, "Windows will ask you to confirm."),
             Err(e) => app.notices.say("trust", Tone::Bad, format!("Windows could not add the certificate: {e}")),
         }
