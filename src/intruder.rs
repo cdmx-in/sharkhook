@@ -657,6 +657,10 @@ pub struct Job {
     lists: Vec<Vec<String>>,
     /// Lists that leave the marked value as it is.
     repeats: Vec<bool>,
+    /// Whether the request is a form body, worked out once instead of on every request.
+    form: bool,
+    /// Whether the jar's cookies apply: off when a cookie is itself a marked position.
+    uses_jar: bool,
     /// Requests, the one without payloads included.
     pub total: u64,
     next: AtomicU64,
@@ -718,12 +722,18 @@ impl Job {
             Attack::Cluster => lists.iter().fold(1_u64, |n, l| n.saturating_mul(l.len() as u64)),
         };
         let total = tries.min(config.limit.min(MAX_REQUESTS)) + 1;
+        let form = config.template.to_ascii_lowercase().contains("x-www-form-urlencoded");
+        let cookie =
+            |l: &str| l.contains(MARK) && l.split_once(':').is_some_and(|h| h.0.eq_ignore_ascii_case("cookie"));
+        let uses_jar = !config.template.lines().any(cookie);
         Ok(Arc::new(Job {
             config,
             pieces,
             bases,
             lists,
             repeats,
+            form,
+            uses_jar,
             total,
             next: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -765,11 +775,10 @@ impl Job {
 
     /// The bytes of a request with these payloads.
     fn request(&self, slots: &[Option<&str>]) -> Vec<u8> {
-        let form = self.config.template.to_ascii_lowercase().contains("x-www-form-urlencoded");
         let mut text = self.pieces[0].clone();
         for (i, slot) in slots.iter().enumerate() {
             let in_address = !text.contains('\n');
-            let in_form = form && text.contains("\n\n");
+            let in_form = self.form && text.contains("\n\n");
             match slot {
                 Some(payload) if self.config.encode && (in_address || in_form) => text.push_str(&safe(payload)),
                 Some(payload) => text.push_str(payload),
@@ -789,8 +798,7 @@ impl Job {
         let slots = self.slots(n);
         let mut request = self.request(&slots);
         // With the jar's cookies, unless a cookie is what is being tried.
-        let tried = |l: &str| l.contains(MARK) && l.split_once(':').is_some_and(|h| h.0.eq_ignore_ascii_case("cookie"));
-        if !self.config.template.lines().any(tried) {
+        if self.uses_jar {
             request = proxy.with_cookies(&self.config.target, &request).unwrap_or(request);
         }
         let payloads = match self.config.attack {
@@ -882,10 +890,13 @@ impl Job {
 
 /// What would end or split an address or a form value, as `%XX`. `%` itself stays: payloads may use it.
 fn safe(payload: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(payload.len());
     for b in payload.bytes() {
         if b <= b' ' || b >= 0x7f || b"\"#&+<>;={}|\\^`".contains(&b) {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
         } else {
             out.push(b as char);
         }
@@ -1127,6 +1138,57 @@ mod tests {
         }
         slow.stop();
         tokio::time::timeout(Duration::from_secs(5), running).await.expect("stopped").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// How many requests a Sniper attack gets through a local server each second. Run with `--nocapture` to see the
+    /// number; the point is to catch a regression in how fast requests are built and sent, not to pin a number.
+    #[tokio::test]
+    async fn requests_are_sent_as_fast_as_the_server_can_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut got = vec![0; 4096];
+                    while let Ok(1..) = tcp.read(&mut got).await {
+                        let body = b"ok";
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                        if tcp.write_all(&[head.as_bytes(), body].concat()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("sharkhook-intruder-bench-{}", std::process::id()));
+        let store = crate::store::Store::open(&dir).unwrap();
+        let proxy = Arc::new(Proxy::new(store, crate::ca::Ca::load_or_create(&dir).unwrap(), false));
+        let target = send::target(&format!("http://127.0.0.1:{port}")).unwrap();
+        let count = 5_000;
+        let mut config = Config::new(
+            target,
+            "POST / HTTP/1.1\nHost: a.test\nUser-Agent: SharkHook\nAccept: */*\nContent-Type: \
+             application/x-www-form-urlencoded\n\nq=§x§"
+                .into(),
+        );
+        config.sets[0].source = Source::parse(&format!("numbers:1..{count}")).unwrap();
+        config.threads = 20;
+        let job = Job::new(config).unwrap();
+        let started = std::time::Instant::now();
+        job.clone().run(proxy.clone()).await;
+        let elapsed = started.elapsed();
+        let rows = job.rows.lock().unwrap().clone();
+        assert!(job.is_finished());
+        assert_eq!(rows.len() as u64, count + 1);
+        let length = rows[0].length;
+        assert!(length > 0 && rows.iter().all(|r| r.error.is_empty() && r.status == 200 && r.length == length));
+        eprintln!(
+            "intruder throughput: {} requests in {elapsed:?} ({:.0} req/s)",
+            rows.len(),
+            rows.len() as f64 / elapsed.as_secs_f64()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
