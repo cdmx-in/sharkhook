@@ -1463,6 +1463,8 @@ mod tests {
         rig.check("intruder setup", &mut wrong);
         rig.gui.intruder.example();
         rig.check("intruder results", &mut wrong);
+        rig.gui.intruder.example_timing();
+        rig.check("intruder timing setup", &mut wrong);
         rig.gui.decoder.add(b"eyJhIjoxfQ==".to_vec());
         rig.gui.tool = Tool::Decoder;
         rig.check("decoder", &mut wrong);

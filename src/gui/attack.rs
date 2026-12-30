@@ -516,11 +516,17 @@ impl Intruder {
         });
         ui.separator();
         heading_line(ui, "Sending");
+        if self.attack == Attack::Timing {
+            soft(ui, "Every request opens its own connection ahead of time; all of them are released together.");
+        }
         for (name, text, tip) in [
             ("At once", &mut self.threads, "Requests at the same time, up to 50"),
             ("Pause ms", &mut self.delay, "How long each waits between two requests"),
             ("At most", &mut self.limit, "Requests in all"),
         ] {
+            if self.attack == Attack::Timing && name != "At most" {
+                continue;
+            }
             ui.horizontal(|ui| {
                 let label = egui::Label::new(RichText::new(name).color(c.soft));
                 ui.add_sized([72.0, 28.0], label).on_hover_text(tip);
@@ -819,6 +825,14 @@ impl Intruder {
             });
         }
         (self.job, self.results, self.chosen) = (Some(job), true, Some(3));
+    }
+
+    /// The Timing mode's setup screen, for the layout test.
+    pub fn example_timing(&mut self) {
+        self.attack = Attack::Timing;
+        self.sets[0].kind = 5;
+        self.sets[0].times = "10".into();
+        self.results = false;
     }
 }
 

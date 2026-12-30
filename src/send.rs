@@ -363,6 +363,40 @@ fn one_chunked_body(mut rest: &[u8]) -> bool {
     }
 }
 
+/// Reads what comes back on a connection that `request` was already written to, timed from `started`: for a batch
+/// of connections opened and written ahead of time, then released together, where the usual pooled send would get
+/// in the way.
+pub async fn read_answer(io: &mut BufReader<Io>, method: &str, wait: Duration, started: Instant) -> io::Result<Answer> {
+    let head = async {
+        loop {
+            match read_head(io).await {
+                Ok(Some(head)) if (100..200).contains(&head.status()) && head.status() != 101 => continue,
+                Ok(Some(head)) => return Ok(head),
+                Ok(None) => return Err(bad("the server closed without answering")),
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let head = timeout(wait, head).await;
+    let head = head.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))??;
+    let status = head.status();
+    let (body, _) = framing(&head, Some(method));
+    let body = if status == 101 { Body::None } else { body };
+    let mut bytes = head.0;
+    let mut left = wait.saturating_sub(started.elapsed());
+    let endless = (300..400).contains(&status) && body == Body::Close;
+    if endless {
+        left = left.min(Duration::from_secs(1));
+    }
+    let done = {
+        let mut limited = (&mut *io).take(MAX_ANSWER);
+        timeout(left, relay(&mut limited, &mut bytes, body, None)).await
+    };
+    let complete = matches!(done, Ok(Ok(true)));
+    let cut = (!complete && !endless) || bytes.len() as u64 >= MAX_ANSWER;
+    Ok(Answer { bytes, status, millis: started.elapsed().as_millis() as u64, cut })
+}
+
 impl Proxy {
     /// `request` with the jar's cookies for where it goes. `None` when the jar is off, the address is out of scope or
     /// there is nothing to change.
