@@ -784,7 +784,7 @@ fn heading_line(ui: &mut Ui, text: &str) {
     ui.label(super::theme::strong(text).size(13.0));
 }
 
-/// How far an attack or a search is.
+/// How far an attack, a search or a check is.
 pub fn progress(ui: &mut Ui, done: u64, total: u64, finished: bool, paused: bool) {
     let c = colors(ui);
     let share = ui.ctx().animate_value_with_time(Id::new("progress"), done as f32 / total.max(1) as f32, 0.2);

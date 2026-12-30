@@ -6,6 +6,7 @@ mod detail;
 mod dialogs;
 mod held;
 mod listeners;
+mod map;
 mod message;
 mod params;
 mod repeater;
@@ -83,21 +84,23 @@ pub enum Tool {
     Decoder,
     Comparer,
     Params,
+    Map,
 }
 
-const TOOLS: [(Tool, &str, &str); 6] = [
+const TOOLS: [(Tool, &str, &str); 7] = [
     (Tool::Proxy, icon::WAVES, "Proxy"),
     (Tool::Repeater, icon::RESEND, "Repeater"),
     (Tool::Intruder, icon::START, "Intruder"),
     (Tool::Decoder, icon::HEX, "Decoder"),
     (Tool::Comparer, icon::UDP, "Comparer"),
     (Tool::Params, icon::SEARCH, "Parameters"),
+    (Tool::Map, icon::TREE, "Map"),
 ];
 
 impl Tool {
     fn color(self, c: &theme::Colors) -> Color32 {
         match self {
-            Tool::Proxy => c.accent,
+            Tool::Proxy | Tool::Map => c.accent,
             Tool::Repeater => c.info,
             Tool::Intruder => c.warn,
             Tool::Decoder => c.mark,
@@ -125,6 +128,7 @@ struct Gui {
     decoder: tools::Decoder,
     comparer: tools::Comparer,
     params: params::Params,
+    map: map::Map,
     table: Table,
     detail: Detail,
     held: Held,
@@ -452,6 +456,7 @@ impl Gui {
             decoder: tools::Decoder::default(),
             comparer: tools::Comparer::default(),
             params: params::Params::default(),
+            map: map::Map::default(),
             table: Table::default(),
             detail: Detail::default(),
             held: Held::default(),
@@ -993,6 +998,11 @@ impl Gui {
                 Tool::Decoder => self.decoder.show(ui, &self.app),
                 Tool::Comparer => self.comparer.show(ui),
                 Tool::Params => self.params.show(ui, &self.app),
+                Tool::Map => {
+                    if self.map.show(ui, &self.app) {
+                        self.open_scope();
+                    }
+                }
             }
         });
         if let Some(rect) = edge
@@ -1496,6 +1506,16 @@ mod tests {
         for problem in ["", "At \"debug\" the app began to answer every request in another way, so the search ended."] {
             rig.gui.params.example(problem);
             rig.check("parameters results", &mut wrong);
+        }
+        rig.gui.app.change_scope(|s| s.set(""));
+        rig.gui.tool = Tool::Map;
+        rig.check("map", &mut wrong);
+        rig.gui.app.change_scope(|s| s.set("api.example.com"));
+        rig.check("map of a server in scope", &mut wrong);
+        assert!(!rig.gui.map.has_asked(), "nothing is sent before the button is pressed");
+        for problem in ["", "The server asked for fewer requests (429), so this stopped"] {
+            rig.gui.map.example(problem);
+            rig.check("map with common paths", &mut wrong);
         }
         rig.gui.app.change_scope(|s| s.set(""));
         rig.gui.give(Tool::Repeater, post);

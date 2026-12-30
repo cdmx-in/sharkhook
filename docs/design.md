@@ -8,9 +8,10 @@ strong colour only where it warns you of something.
 1. **Orange means "waiting for you".** Held requests and messages, and nothing else. When holding is on, the line
    under the toolbar turns orange, so you never wonder why an app hangs.
 2. **Colour helps you find your place.** Each tool has its own: Proxy teal, Repeater blue, Intruder yellow, Decoder
-   magenta, Comparer green, Parameters violet. In traffic, header names, methods, statuses and values are told apart by
-   colour. Teal is what you can act on or have chosen. Green, blue, yellow and red are also results. Colour is never
-   the only sign: there is always a word, a number or an icon with it.
+   magenta, Comparer green, Parameters violet. Map, which reads the Proxy's flows, shares its teal. In traffic, header
+   names, methods, statuses and values are told apart by colour. Teal is what you can act on or have chosen. Green,
+   blue, yellow and red are also results. Colour is never the only sign: there is always a word, a number or an icon
+   with it.
 3. **Captured bytes are monospace; our own words are not.** You can always tell which is which.
 4. **Nothing moves unless something happened.** Then it moves for 120 to 250 ms and stops. No frame is drawn while
    the window is idle, apart from a blinking text cursor or a spinner.

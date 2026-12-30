@@ -50,6 +50,7 @@ and Windows, with a window and a command line.
 | <img src="docs/art/forward.svg" width="20" height="20" alt="" align="top"> | **Intruder** | Send one request many times with payloads in marked places, and sort the answers to find the odd one. A Timing mode opens 2 to 50 connections ahead of time and releases them together, to see whether the server handles overlapping requests safely. [How](docs/intruder.md) |
 | <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Decoder and Comparer** | Encode, decode and hash in steps; see two messages line by line. |
 | <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Parameters** | Find the parameters, headers and cookies your app reads but its own requests do not show, such as a forgotten debug switch. [How](#parameters) |
+| <img src="docs/art/what.svg" width="20" height="20" alt="" align="top"> | **Map** | The paths each server has, from what was recorded, with `/users/1` and `/users/2` as one. Press a button to also check it for 40 common ones. [How](#map) |
 | <img src="docs/art/cli.svg" width="20" height="20" alt="" align="top"> | **For AI assistants** | `sharkhook mcp` lets an assistant read the flows and send requests, to the hosts you allow. [How](docs/intruder.md#ai-assistants-mcp) |
 | <img src="docs/art/export.svg" width="20" height="20" alt="" align="top"> | **Export to `.pcap`** | Open the decrypted traffic in other packet tools. |
 
@@ -106,8 +107,8 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 
 ## <img src="docs/art/window.svg" width="24" height="24" alt="" align="top"> The window
 
-- The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder**, **Comparer** and **Parameters**.
-  Right-click a flow to send it to one, or to copy it as a `curl` command.
+- The tabs at the top are the tools: **Proxy**, **Repeater**, **Intruder**, **Decoder**, **Comparer**, **Parameters**
+  and [**Map**](#map). Right-click a flow to send it to one, or to copy it as a `curl` command.
 - The **Proxy** switch turns recording off and on. Off, traffic passes straight through: nothing is decrypted,
   recorded or held, and the test browser keeps working. A connection that was being decrypted, or is a WebSocket, is
   closed, and the app's next one passes untouched.
@@ -244,6 +245,30 @@ What it cannot show you:
 - Apps that pin their certificate refuse the connection.
 - Apps that ignore the system proxy, and QUIC (HTTP/3), do not pass through SharkHook. For the first kind, see
   [Apps that ignore proxy settings](#transparent).
+
+</details>
+
+<a name="map"></a>
+<details>
+<summary><img src="docs/art/what.svg" width="20" height="20" alt="" align="top">&nbsp; <b>Map</b>: which paths your app has, beyond those you clicked</summary>
+<br>
+
+**Recorded paths.** The **Map** tab lists every path of a server in the recorded traffic once, with its methods, its
+statuses and how often it was asked for. The query is left out, and a part that is a number or a UUID becomes `{id}`:
+`/users/1` and `/users/2` are both `/users/{id}`. This sends nothing. With a scope that hides other traffic, only what
+is in it is listed. Click a path to copy its address.
+
+**Common paths.** **Check common paths** asks the chosen server for 40 paths that many apps have, such as
+`/robots.txt`, `/health`, `/version` and `/openapi.json`, and lists those that are there.
+
+- Nothing is sent before you press the button, and only to a server that a line of your **Scope** asks for. Paths you
+  left out with `!` are skipped. **Only check systems you own or are allowed to test.**
+- It sends one `GET` at a time with a pause of 0.2 seconds before each, without your cookies, and follows no redirect.
+  **Stop checking** ends it at once, and it stops by itself when the server answers 429 (too many requests).
+- It first asks for a path that cannot exist, to learn how your app says "not found". Answers that say the same are not
+  listed, whatever their status and even if they carry a new time or request number each time. 404 and 410 never are.
+- A path that is listed answered in its own way. That can also be a redirect, a refusal (401, 403) or an error.
+- These requests are not added to the flows.
 
 </details>
 
