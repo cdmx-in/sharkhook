@@ -542,7 +542,7 @@ impl Gui {
             }
             ui.spacing_mut().item_spacing.x = 2.0;
             for (tool, icon, name) in TOOLS {
-                let text = if width < 740.0 { "" } else { name };
+                let text = if width < 1300.0 { "" } else { name };
                 let count = if tool == Tool::Proxy { waiting } else { 0 };
                 let color = if count > 0 { c.hold } else { tool.color(c) };
                 let response = widgets::tool(ui, self.tool == tool, color, icon, text, count);
