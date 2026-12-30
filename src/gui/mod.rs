@@ -12,6 +12,7 @@ mod params;
 mod repeater;
 mod table;
 mod theme;
+mod tokens;
 mod tools;
 mod widgets;
 
@@ -85,9 +86,10 @@ pub enum Tool {
     Comparer,
     Params,
     Map,
+    Tokens,
 }
 
-const TOOLS: [(Tool, &str, &str); 7] = [
+const TOOLS: [(Tool, &str, &str); 8] = [
     (Tool::Proxy, icon::WAVES, "Proxy"),
     (Tool::Repeater, icon::RESEND, "Repeater"),
     (Tool::Intruder, icon::START, "Intruder"),
@@ -95,6 +97,7 @@ const TOOLS: [(Tool, &str, &str); 7] = [
     (Tool::Comparer, icon::UDP, "Comparer"),
     (Tool::Params, icon::SEARCH, "Parameters"),
     (Tool::Map, icon::TREE, "Map"),
+    (Tool::Tokens, icon::LOCK, "Tokens"),
 ];
 
 impl Tool {
@@ -106,6 +109,7 @@ impl Tool {
             Tool::Decoder => c.mark,
             Tool::Comparer => c.good,
             Tool::Params => c.find,
+            Tool::Tokens => c.bad,
         }
     }
 }
@@ -118,6 +122,7 @@ pub enum Hand {
     /// A name for it and the message.
     Comparer(String, Vec<u8>),
     Params(Target, Vec<u8>),
+    Tokens(Target, Vec<u8>),
 }
 
 struct Gui {
@@ -129,6 +134,7 @@ struct Gui {
     comparer: tools::Comparer,
     params: params::Params,
     map: map::Map,
+    tokens: tokens::Tokens,
     table: Table,
     detail: Detail,
     held: Held,
@@ -457,6 +463,7 @@ impl Gui {
             comparer: tools::Comparer::default(),
             params: params::Params::default(),
             map: map::Map::default(),
+            tokens: tokens::Tokens::default(),
             table: Table::default(),
             detail: Detail::default(),
             held: Held::default(),
@@ -745,6 +752,7 @@ impl Gui {
             Tool::Intruder if flow.is_http() => self.app.hand(Hand::Intruder(target, request)),
             Tool::Params if flow.is_http() => self.app.hand(Hand::Params(target, request)),
             Tool::Decoder => self.app.hand(Hand::Decoder(request)),
+            Tool::Tokens if flow.is_http() => self.app.hand(Hand::Tokens(target, request)),
             Tool::Comparer => {
                 let name = format!("Flow {id}");
                 // An answer is what usually differs.
@@ -775,6 +783,10 @@ impl Gui {
                 Hand::Decoder(bytes) => {
                     self.decoder.add(bytes);
                     Tool::Decoder
+                }
+                Hand::Tokens(target, request) => {
+                    self.tokens.add(target, request);
+                    Tool::Tokens
                 }
                 Hand::Comparer(name, message) => {
                     // The tool opens once both sides are there.
@@ -1003,6 +1015,7 @@ impl Gui {
                         self.open_scope();
                     }
                 }
+                Tool::Tokens => self.tokens.show(ui, &self.app),
             }
         });
         if let Some(rect) = edge
@@ -1518,6 +1531,9 @@ mod tests {
             rig.check("map with common paths", &mut wrong);
         }
         rig.gui.app.change_scope(|s| s.set(""));
+        rig.gui.tokens.example();
+        rig.gui.tool = Tool::Tokens;
+        rig.check("tokens", &mut wrong);
         rig.gui.give(Tool::Repeater, post);
         rig.settle();
         assert_eq!(rig.gui.tool, Tool::Repeater, "what is handed over opens its tool");

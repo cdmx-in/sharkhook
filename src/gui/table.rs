@@ -494,6 +494,9 @@ impl Table {
                 if item(ui, false, icon::SEARCH, "Find parameters").clicked() {
                     chosen = Some(Picked::To(Tool::Params, flow.id));
                 }
+                if item(ui, false, icon::LOCK, "Send to Tokens").clicked() {
+                    chosen = Some(Picked::To(Tool::Tokens, flow.id));
+                }
             }
             if item(ui, false, icon::UDP, "Send to Comparer").clicked() {
                 chosen = Some(Picked::To(Tool::Comparer, flow.id));
