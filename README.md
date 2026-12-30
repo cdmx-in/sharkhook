@@ -160,6 +160,9 @@ flag makes this browser, and nothing else on your system, accept certificates fr
 | Ctrl+Plus, Ctrl+Minus | Make everything larger or smaller |
 | F1 | Show the keys |
 
+Ctrl+R, Ctrl+I, Ctrl+F, Ctrl+Enter and F1 can be changed to other keys: open Shortcuts from the same menu as the
+keys page, click a row and press the new combination. It is kept for next time in `~/.sharkhook/shortcuts`.
+
 ![A held request in light colours, being edited before it goes on](docs/held-light.png)
 
 ## <img src="docs/art/recipes.svg" width="24" height="24" alt="" align="top"> Recipes

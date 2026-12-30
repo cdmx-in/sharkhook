@@ -6,13 +6,14 @@ use std::{
     time::Instant,
 };
 
-use eframe::egui::{Key, Label, Modifiers, RichText, Ui};
+use eframe::egui::{Label, RichText, Ui};
 use tokio::{runtime::Handle, task::AbortHandle};
 
 use super::{
     App, Hand,
     detail::{Share, editor, panes},
     message::{Viewer, outcome},
+    shortcuts::Command,
     theme::{colors, icon},
     widgets::{Look, button, callout, choice, enabled, field, heading, soft, spinner, switch},
 };
@@ -283,7 +284,7 @@ impl Repeater {
             return;
         }
         let Some(tab) = self.tabs.get_mut(self.now) else { return };
-        let send_key = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+        let send_key = app.consume_shortcut(ui.ctx(), Command::SendRepeater);
         let room = ui.available_width();
         ui.horizontal_wrapped(|ui| {
             let address = field(&mut tab.address, icon::HTTP, "https://host:port");
@@ -293,8 +294,12 @@ impl Repeater {
                     waiting.task.abort();
                     tab.waiting = None;
                 }
-            } else if button(ui, Look::Primary, icon::SEND, "Send").on_hover_text("Ctrl+Enter").clicked() || send_key {
-                tab.send(&app.proxy, &app.runtime, !self.stay);
+            } else {
+                let tip = app.format_shortcut(Command::SendRepeater);
+                let send = button(ui, Look::Primary, icon::SEND, "Send").on_hover_text(tip).clicked();
+                if send || send_key {
+                    tab.send(&app.proxy, &app.runtime, !self.stay);
+                }
             }
             let older = tab.at > 0;
             if enabled(ui, older, Look::Plain, icon::LEFT, "").on_hover_text("The request before").clicked() {
