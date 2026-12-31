@@ -878,6 +878,12 @@ impl Job {
     async fn burst(&self, proxy: &Proxy) {
         let mut opened = Vec::new();
         for n in 1..self.total {
+            while self.is_paused() && !self.stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let slots = self.slots(n);
             let request = self.with_cookies(proxy, self.request(&slots));
             let payloads = self.payloads_of(&slots);
@@ -900,9 +906,15 @@ impl Job {
                 }
             }
         }
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
         // Held back until every connection is ready for it: only this last, small write is left for the release.
         let mut armed = Vec::new();
         for (n, payloads, request, mut io) in opened {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let last = request.len().saturating_sub(1);
             let ready = io.write_all(&request[..last]).await.and(io.flush().await);
             match ready {
@@ -1367,6 +1379,21 @@ mod tests {
         assert!(rows.iter().all(|r| r.error.is_empty()), "{:?}", rows.iter().map(|r| &r.error).collect::<Vec<_>>());
         assert!(peak.load(Ordering::SeqCst) > 1, "the batch must reach the server overlapping, not one by one");
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_before_a_timing_batch_opens_nothing() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-timing-stop-{}", std::process::id()));
+        let store = crate::store::Store::open(&dir).unwrap();
+        let proxy = Arc::new(Proxy::new(store, crate::ca::Ca::load_or_create(&dir).unwrap(), false));
+        let mut config = Config::new(send::target("http://127.0.0.1:1").unwrap(), "GET / HTTP/1.1".into());
+        config.attack = Attack::Timing;
+        config.sets[0].source = Source::Repeat(50);
+        let job = Job::new(config).unwrap();
+        job.stop();
+        job.burst(&proxy).await;
+        assert!(job.rows.lock().unwrap().is_empty(), "a Stop already asked for must be heard before the first open");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
