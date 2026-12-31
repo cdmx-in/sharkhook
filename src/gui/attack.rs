@@ -371,7 +371,19 @@ impl Intruder {
         self.job.as_ref().is_some_and(|j| !j.is_finished())
     }
 
+    /// Whether a line of the scope names where this would go. An address that does not parse yet is let through,
+    /// so the real error shows once "Start attack" is clicked.
+    fn in_scope(&self, app: &App) -> bool {
+        send::target(&self.address)
+            .ok()
+            .is_none_or(|t| app.proxy.scope.lock().unwrap().names(&send::flow_of(&t, self.template.as_bytes())))
+    }
+
     fn start(&mut self, app: &App) {
+        if !self.in_scope(app) {
+            self.error = "That address is not in your scope.".into();
+            return;
+        }
         match self.config().and_then(Job::new) {
             Ok(job) => {
                 app.runtime.spawn(job.clone().run(app.proxy.clone()));
@@ -393,6 +405,7 @@ impl Intruder {
     fn setup(&mut self, ui: &mut Ui, app: &App) {
         let c = colors(ui);
         let room = ui.available_width();
+        let in_scope = self.in_scope(app);
         ui.horizontal_wrapped(|ui| {
             let address = field(&mut self.address, icon::HTTP, "https://host:port");
             ui.add(address.desired_width((room * 0.34).clamp(230.0, 380.0)));
@@ -410,7 +423,7 @@ impl Intruder {
                 {
                     job.stop();
                 }
-            } else if button(ui, Look::Primary, icon::START, "Start attack").clicked() {
+            } else if enabled(ui, in_scope, Look::Primary, icon::START, "Start attack").clicked() {
                 self.start(app);
             }
             if self.job.is_some() && button(ui, Look::Plain, icon::TREE, "Results").clicked() {
@@ -419,6 +432,18 @@ impl Intruder {
         });
         if let Some(about) = ATTACKS.iter().find(|a| a.0 == self.attack) {
             soft(ui, about.3);
+        }
+        if !in_scope && let Ok(target) = send::target(&self.address) {
+            let text = format!(
+                "{} is not in your scope. This can send many requests, so it only goes to addresses that a line of \
+                 your scope names.",
+                target.host
+            );
+            callout(ui, c.warn, icon::SCOPE, &text);
+            let line = if target.host.contains(':') { format!("[{}]", target.host) } else { target.host.clone() };
+            if button(ui, Look::Plain, icon::SCOPE, "Add host to scope").clicked() {
+                app.change_scope(|s| s.add(&line));
+            }
         }
         if !self.error.is_empty() {
             callout(ui, c.bad, icon::WARNING, &self.error);
@@ -516,11 +541,17 @@ impl Intruder {
         });
         ui.separator();
         heading_line(ui, "Sending");
+        if self.attack == Attack::Timing {
+            soft(ui, "Every request opens its own connection ahead of time; all of them are released together.");
+        }
         for (name, text, tip) in [
             ("At once", &mut self.threads, "Requests at the same time, up to 50"),
             ("Pause ms", &mut self.delay, "How long each waits between two requests"),
             ("At most", &mut self.limit, "Requests in all"),
         ] {
+            if self.attack == Attack::Timing && name != "At most" {
+                continue;
+            }
             ui.horizontal(|ui| {
                 let label = egui::Label::new(RichText::new(name).color(c.soft));
                 ui.add_sized([72.0, 28.0], label).on_hover_text(tip);
@@ -778,8 +809,8 @@ fn heading_line(ui: &mut Ui, text: &str) {
     ui.label(super::theme::strong(text).size(13.0));
 }
 
-/// How far the attack is.
-fn progress(ui: &mut Ui, done: u64, total: u64, finished: bool, paused: bool) {
+/// How far an attack, a search or a check is.
+pub fn progress(ui: &mut Ui, done: u64, total: u64, finished: bool, paused: bool) {
     let c = colors(ui);
     let share = ui.ctx().animate_value_with_time(Id::new("progress"), done as f32 / total.max(1) as f32, 0.2);
     let state = match (finished, paused) {
@@ -819,6 +850,14 @@ impl Intruder {
             });
         }
         (self.job, self.results, self.chosen) = (Some(job), true, Some(3));
+    }
+
+    /// The Timing mode's setup screen, for the layout test.
+    pub fn example_timing(&mut self) {
+        self.attack = Attack::Timing;
+        self.sets[0].kind = 5;
+        self.sets[0].times = "10".into();
+        self.results = false;
     }
 }
 

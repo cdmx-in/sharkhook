@@ -8,6 +8,7 @@ use eframe::egui::{self, Align2, FontId, Id, Margin, RichText, ScrollArea, Sense
 use super::{
     App,
     detail::{Share, editor, hex, split},
+    shortcuts::Command,
     table::thousands,
     theme::{colors, icon, tint, title},
     widgets::{Look, button, callout, cell, enabled, soft, switch, tab},
@@ -279,10 +280,11 @@ impl Held {
     }
 
     fn actions(&mut self, ui: &mut Ui, app: &App) {
-        let key = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let key = app.consume_shortcut(ui.ctx(), Command::ForwardHeld);
         ui.horizontal_wrapped(|ui| {
             let fine = self.problem.is_none();
-            let forward = enabled(ui, fine, Look::Primary, icon::SEND, "Forward").on_hover_text("Ctrl+Enter");
+            let tip = app.format_shortcut(Command::ForwardHeld);
+            let forward = enabled(ui, fine, Look::Primary, icon::SEND, "Forward").on_hover_text(tip);
             if fine && (key || forward.clicked()) {
                 self.forward(app);
             }

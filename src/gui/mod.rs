@@ -6,10 +6,14 @@ mod detail;
 mod dialogs;
 mod held;
 mod listeners;
+mod map;
 mod message;
+mod params;
 mod repeater;
+mod shortcuts;
 mod table;
 mod theme;
+mod tokens;
 mod tools;
 mod widgets;
 
@@ -24,8 +28,8 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Color32, Context, Id, Key, Layout, Margin, Modifiers, RichText, Stroke, ThemePreference, Ui,
-    UserAttentionType, ViewportCommand, vec2,
+    self, Align, Color32, Context, Id, Key, Layout, Margin, RichText, Stroke, ThemePreference, Ui, UserAttentionType,
+    ViewportCommand, vec2,
 };
 use tokio::runtime::Handle;
 
@@ -44,6 +48,7 @@ use detail::{Detail, Share, Start};
 use dialogs::{Devices, Dialog, Form, Renewal, Said};
 use held::Held;
 use message::Show;
+use shortcuts::{Bindings, Command};
 use table::{Picked, Table, thousands};
 use theme::{colors, icon, strong};
 use widgets::{Look, Notices, Tone, button, choice, field, grip, item, menu, since_shown, soft, switch};
@@ -71,6 +76,8 @@ struct App {
     handed: RefCell<Vec<Hand>>,
     /// Where the listeners are kept, unless the command line named them.
     saved: Option<Saved>,
+    /// The app's own command shortcuts, changed from their defaults.
+    bindings: Mutex<Bindings>,
 }
 
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
@@ -81,24 +88,32 @@ pub enum Tool {
     Intruder,
     Decoder,
     Comparer,
+    Params,
+    Map,
+    Tokens,
 }
 
-const TOOLS: [(Tool, &str, &str); 5] = [
+const TOOLS: [(Tool, &str, &str); 8] = [
     (Tool::Proxy, icon::WAVES, "Proxy"),
     (Tool::Repeater, icon::RESEND, "Repeater"),
     (Tool::Intruder, icon::START, "Intruder"),
     (Tool::Decoder, icon::HEX, "Decoder"),
     (Tool::Comparer, icon::UDP, "Comparer"),
+    (Tool::Params, icon::SEARCH, "Parameters"),
+    (Tool::Map, icon::TREE, "Map"),
+    (Tool::Tokens, icon::LOCK, "Tokens"),
 ];
 
 impl Tool {
     fn color(self, c: &theme::Colors) -> Color32 {
         match self {
-            Tool::Proxy => c.accent,
+            Tool::Proxy | Tool::Map => c.accent,
             Tool::Repeater => c.info,
             Tool::Intruder => c.warn,
             Tool::Decoder => c.mark,
             Tool::Comparer => c.good,
+            Tool::Params => c.find,
+            Tool::Tokens => c.bad,
         }
     }
 }
@@ -110,6 +125,8 @@ pub enum Hand {
     Decoder(Vec<u8>),
     /// A name for it and the message.
     Comparer(String, Vec<u8>),
+    Params(Target, Vec<u8>),
+    Tokens(Target, Vec<u8>),
 }
 
 struct Gui {
@@ -119,6 +136,9 @@ struct Gui {
     intruder: attack::Intruder,
     decoder: tools::Decoder,
     comparer: tools::Comparer,
+    params: params::Params,
+    map: map::Map,
+    tokens: tokens::Tokens,
     table: Table,
     detail: Detail,
     held: Held,
@@ -154,6 +174,7 @@ pub fn run(
 ) -> Result<(), eframe::Error> {
     #[cfg(windows)]
     hide_own_console();
+    let bindings = Mutex::new(Bindings::load(&home));
     let app = App {
         proxy,
         runtime,
@@ -165,6 +186,7 @@ pub fn run(
         android_text: Arc::default(),
         handed: RefCell::default(),
         saved,
+        bindings,
     };
     if let Some(problem) = problem {
         app.notices.say("start", Tone::Bad, problem);
@@ -275,6 +297,45 @@ impl App {
                     self.notices.say("theme", Tone::Bad, format!("The choice could not be saved for next time: {e}"));
                 }
             }
+        }
+    }
+
+    /// `cmd`'s shortcut, used up so it is not also seen elsewhere.
+    fn consume_shortcut(&self, ctx: &Context, cmd: Command) -> bool {
+        self.bindings.lock().unwrap().consume(ctx, cmd)
+    }
+
+    /// What is shown for `cmd`'s shortcut, such as "Ctrl+R".
+    fn format_shortcut(&self, cmd: Command) -> String {
+        self.bindings.lock().unwrap().format(cmd)
+    }
+
+    /// Changes `cmd`'s shortcut and keeps it for next time, unless another command already has it.
+    fn change_shortcut(&self, cmd: Command, shortcut: egui::KeyboardShortcut) {
+        let mut bindings = self.bindings.lock().unwrap();
+        match bindings.set(cmd, shortcut) {
+            Ok(()) => self.keep_shortcuts(&bindings),
+            Err(other) => {
+                self.notices.say("shortcuts", Tone::Bad, format!("{} already uses that key.", other.label()));
+            }
+        }
+    }
+
+    fn reset_shortcut(&self, cmd: Command) {
+        let mut bindings = self.bindings.lock().unwrap();
+        bindings.reset(cmd);
+        self.keep_shortcuts(&bindings);
+    }
+
+    fn reset_all_shortcuts(&self) {
+        let mut bindings = self.bindings.lock().unwrap();
+        bindings.reset_all();
+        self.keep_shortcuts(&bindings);
+    }
+
+    fn keep_shortcuts(&self, bindings: &Bindings) {
+        if let Err(e) = bindings.save(&self.home) {
+            self.notices.say("shortcuts", Tone::Bad, format!("The shortcuts could not be saved: {e}"));
         }
     }
 
@@ -445,6 +506,9 @@ impl Gui {
             intruder: attack::Intruder::default(),
             decoder: tools::Decoder::default(),
             comparer: tools::Comparer::default(),
+            params: params::Params::default(),
+            map: map::Map::default(),
+            tokens: tokens::Tokens::default(),
             table: Table::default(),
             detail: Detail::default(),
             held: Held::default(),
@@ -472,13 +536,13 @@ impl Gui {
         ui.horizontal(|ui| {
             let (mark, _) = ui.allocate_exact_size(vec2(26.0, 36.0), egui::Sense::hover());
             theme::paint_hook(ui.painter(), mark.center(), 24.0, c.accent);
-            if width > 840.0 {
+            if width > 990.0 {
                 ui.label(strong("SharkHook").size(16.0));
                 ui.add_space(8.0);
             }
             ui.spacing_mut().item_spacing.x = 2.0;
             for (tool, icon, name) in TOOLS {
-                let text = if width < 680.0 { "" } else { name };
+                let text = if width < 1300.0 { "" } else { name };
                 let count = if tool == Tool::Proxy { waiting } else { 0 };
                 let color = if count > 0 { c.hold } else { tool.color(c) };
                 let response = widgets::tool(ui, self.tool == tool, color, icon, text, count);
@@ -600,8 +664,12 @@ impl Gui {
 
     /// The tools at the right, as buttons or in a menu.
     fn tools(&mut self, ui: &mut Ui, mut add: impl FnMut(&mut Ui, &str, &str, &str) -> bool) {
-        if add(ui, icon::HELP, "Keys and help", "Keys and help (F1)") {
+        let tip = format!("Keys and help ({})", self.app.format_shortcut(Command::Help));
+        if add(ui, icon::HELP, "Keys and help", &tip) {
             self.dialog = Some(Dialog::Help);
+        }
+        if add(ui, icon::KEYBOARD, "Shortcuts", "Change the keyboard shortcuts") {
+            self.dialog = Some(Dialog::Shortcuts(None));
         }
         if add(ui, icon::EXPORT, "Export", "Save all flows as a .pcap packet capture") {
             self.app.export();
@@ -731,7 +799,9 @@ impl Gui {
         match tool {
             Tool::Repeater if flow.is_http() => self.app.hand(Hand::Repeater(target, request)),
             Tool::Intruder if flow.is_http() => self.app.hand(Hand::Intruder(target, request)),
+            Tool::Params if flow.is_http() => self.app.hand(Hand::Params(target, request)),
             Tool::Decoder => self.app.hand(Hand::Decoder(request)),
+            Tool::Tokens if flow.is_http() => self.app.hand(Hand::Tokens(target, request)),
             Tool::Comparer => {
                 let name = format!("Flow {id}");
                 // An answer is what usually differs.
@@ -763,6 +833,10 @@ impl Gui {
                     self.decoder.add(bytes);
                     Tool::Decoder
                 }
+                Hand::Tokens(target, request) => {
+                    self.tokens.add(target, request);
+                    Tool::Tokens
+                }
                 Hand::Comparer(name, message) => {
                     // The tool opens once both sides are there.
                     if !self.comparer.add(name, &message) {
@@ -771,6 +845,13 @@ impl Gui {
                     }
                     self.app.notices.clear("hand");
                     Tool::Comparer
+                }
+                Hand::Params(target, request) => {
+                    if let Err(why) = self.params.add(&target, request) {
+                        self.app.notices.say("hand", Tone::Bad, why);
+                        continue;
+                    }
+                    Tool::Params
                 }
             };
             ctx.request_repaint();
@@ -803,22 +884,31 @@ impl Gui {
     }
 
     fn keys(&mut self, ctx: &Context, narrow: bool) {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+        // While a new shortcut is being captured, every other key is left alone (consumed below), even Help's.
+        let listening = if let Some(Dialog::Shortcuts(cmd)) = &self.dialog { *cmd } else { None };
+        if let Some(cmd) = listening {
+            if let Some(shortcut) = shortcuts::capture(ctx) {
+                self.app.change_shortcut(cmd, shortcut);
+                self.dialog = Some(Dialog::Shortcuts(None));
+            }
+            return;
+        }
+        if self.app.consume_shortcut(ctx, Command::Help) {
             self.dialog = Some(Dialog::Help);
         }
         if self.dialog.is_some() || egui::Popup::is_any_open(ctx) || self.tool != Tool::Proxy {
             return;
         }
         if let Some(id) = self.selected {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
+            if self.app.consume_shortcut(ctx, Command::GiveRepeater) {
                 self.give(Tool::Repeater, id);
             }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::I)) {
+            if self.app.consume_shortcut(ctx, Command::GiveIntruder) {
                 self.give(Tool::Intruder, id);
             }
         }
         let search = Id::new("search");
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+        if self.app.consume_shortcut(ctx, Command::FocusSearch) {
             self.inside = false;
             ctx.memory_mut(|m| m.request_focus(search));
         }
@@ -977,6 +1067,13 @@ impl Gui {
                 Tool::Intruder => self.intruder.show(ui, &self.app),
                 Tool::Decoder => self.decoder.show(ui, &self.app),
                 Tool::Comparer => self.comparer.show(ui),
+                Tool::Params => self.params.show(ui, &self.app),
+                Tool::Map => {
+                    if self.map.show(ui, &self.app) {
+                        self.open_scope();
+                    }
+                }
+                Tool::Tokens => self.tokens.show(ui, &self.app),
             }
         });
         if let Some(rect) = edge
@@ -1010,7 +1107,7 @@ mod tests {
         replace::{PARTS, Part},
         store::{Flow, Store},
     };
-    use eframe::egui::{FontFamily, RawInput, Rect, Shape, epaint::ClippedShape, pos2};
+    use eframe::egui::{FontFamily, Modifiers, RawInput, Rect, Shape, epaint::ClippedShape, pos2};
 
     struct Rig {
         gui: Gui,
@@ -1048,6 +1145,7 @@ mod tests {
                 android_text: Arc::default(),
                 handed: RefCell::default(),
                 saved: None,
+                bindings: Mutex::new(Bindings::load(&home)),
             };
             let ctx = Context::default();
             theme::install(&ctx);
@@ -1463,12 +1561,38 @@ mod tests {
         rig.check("intruder setup", &mut wrong);
         rig.gui.intruder.example();
         rig.check("intruder results", &mut wrong);
+        rig.gui.intruder.example_timing();
+        rig.check("intruder timing setup", &mut wrong);
         rig.gui.decoder.add(b"eyJhIjoxfQ==".to_vec());
         rig.gui.tool = Tool::Decoder;
         rig.check("decoder", &mut wrong);
         rig.gui.comparer.example();
         rig.gui.tool = Tool::Comparer;
         rig.check("comparer", &mut wrong);
+        rig.gui.give(Tool::Params, post);
+        rig.settle();
+        assert_eq!(rig.gui.tool, Tool::Params);
+        rig.check("parameters, not in scope", &mut wrong);
+        rig.gui.app.change_scope(|s| s.set("api.example.com"));
+        rig.check("parameters setup", &mut wrong);
+        for problem in ["", "At \"debug\" the app began to answer every request in another way, so the search ended."] {
+            rig.gui.params.example(problem);
+            rig.check("parameters results", &mut wrong);
+        }
+        rig.gui.app.change_scope(|s| s.set(""));
+        rig.gui.tool = Tool::Map;
+        rig.check("map", &mut wrong);
+        rig.gui.app.change_scope(|s| s.set("api.example.com"));
+        rig.check("map of a server in scope", &mut wrong);
+        assert!(!rig.gui.map.has_asked(), "nothing is sent before the button is pressed");
+        for problem in ["", "The server asked for fewer requests (429), so this stopped"] {
+            rig.gui.map.example(problem);
+            rig.check("map with common paths", &mut wrong);
+        }
+        rig.gui.app.change_scope(|s| s.set(""));
+        rig.gui.tokens.example();
+        rig.gui.tool = Tool::Tokens;
+        rig.check("tokens", &mut wrong);
         rig.gui.give(Tool::Repeater, post);
         rig.settle();
         assert_eq!(rig.gui.tool, Tool::Repeater, "what is handed over opens its tool");
@@ -1497,6 +1621,8 @@ mod tests {
             Dialog::Scope(typed),
             Dialog::Logs,
             Dialog::Cookies,
+            Dialog::Shortcuts(None),
+            Dialog::Shortcuts(Some(Command::GiveRepeater)),
         ];
         let here = rig.gui.app.proxy.http_addr().unwrap();
         for dialog in rest.into_iter().chain(Form::each().chain(Form::changes(here)).map(Dialog::Listener)) {

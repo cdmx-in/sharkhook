@@ -6,13 +6,14 @@ use std::{
     time::Instant,
 };
 
-use eframe::egui::{Key, Label, Modifiers, RichText, Ui};
+use eframe::egui::{Label, RichText, Ui};
 use tokio::{runtime::Handle, task::AbortHandle};
 
 use super::{
     App, Hand,
     detail::{Share, editor, panes},
     message::{Viewer, outcome},
+    shortcuts::Command,
     theme::{colors, icon},
     widgets::{Look, button, callout, choice, enabled, field, heading, soft, spinner, switch},
 };
@@ -147,6 +148,14 @@ impl Tab {
         }
     }
 
+    /// Whether a line of the scope names where this is addressed. An address that does not parse yet is let
+    /// through, so the real error shows once "Send" is clicked.
+    fn in_scope(&self, proxy: &Proxy) -> bool {
+        send::target(&self.address)
+            .ok()
+            .is_none_or(|t| proxy.scope.lock().unwrap().names(&send::flow_of(&t, &self.request())))
+    }
+
     fn send(&mut self, proxy: &Arc<Proxy>, runtime: &Handle, follow: bool) {
         let target = match send::target(&self.address) {
             Ok(target) => target,
@@ -162,6 +171,10 @@ impl Tab {
     /// Sends exactly this to exactly there, with the cookies for there.
     fn launch(&mut self, proxy: &Arc<Proxy>, runtime: &Handle, (target, request, wire): Next, follow: bool) {
         self.error.clear();
+        if !proxy.scope.lock().unwrap().names(&send::flow_of(&target, &request)) {
+            self.error = format!("{} is not in your scope.", target.host);
+            return;
+        }
         let slot = Slot::default();
         let (proxy, out, kept) = (proxy.clone(), slot.clone(), self.kept.take());
         let task = runtime.spawn(async move {
@@ -283,8 +296,9 @@ impl Repeater {
             return;
         }
         let Some(tab) = self.tabs.get_mut(self.now) else { return };
-        let send_key = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+        let send_key = app.consume_shortcut(ui.ctx(), Command::SendRepeater);
         let room = ui.available_width();
+        let in_scope = tab.in_scope(&app.proxy);
         ui.horizontal_wrapped(|ui| {
             let address = field(&mut tab.address, icon::HTTP, "https://host:port");
             ui.add(address.desired_width((room * 0.34).clamp(230.0, 380.0)));
@@ -293,8 +307,12 @@ impl Repeater {
                     waiting.task.abort();
                     tab.waiting = None;
                 }
-            } else if button(ui, Look::Primary, icon::SEND, "Send").on_hover_text("Ctrl+Enter").clicked() || send_key {
-                tab.send(&app.proxy, &app.runtime, !self.stay);
+            } else {
+                let tip = app.format_shortcut(Command::SendRepeater);
+                let send = enabled(ui, in_scope, Look::Primary, icon::SEND, "Send").on_hover_text(tip).clicked();
+                if send || (send_key && in_scope) {
+                    tab.send(&app.proxy, &app.runtime, !self.stay);
+                }
             }
             let older = tab.at > 0;
             if enabled(ui, older, Look::Plain, icon::LEFT, "").on_hover_text("The request before").clicked() {
@@ -372,6 +390,18 @@ impl Repeater {
         });
         if !tab.error.is_empty() {
             callout(ui, c.bad, icon::WARNING, &tab.error);
+        }
+        if !in_scope && let Ok(target) = send::target(&tab.address) {
+            let text = format!(
+                "{} is not in your scope. This can resend as often as wanted, so it only goes to addresses that a \
+                 line of your scope names.",
+                target.host
+            );
+            callout(ui, c.warn, icon::SCOPE, &text);
+            let line = if target.host.contains(':') { format!("[{}]", target.host) } else { target.host.clone() };
+            if button(ui, Look::Plain, icon::SCOPE, "Add host to scope").clicked() {
+                app.change_scope(|s| s.add(&line));
+            }
         }
         let across = ui.available_width() >= 640.0;
         let response = &mut self.response;
@@ -465,6 +495,7 @@ mod tests {
     async fn the_next_send_takes_no_secret_to_another_server_and_typing_is_not_undone() {
         let dir = std::env::temp_dir().join(format!("sharkhook-repeater-{}", std::process::id()));
         let proxy = Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false);
+        proxy.scope.lock().unwrap().set("127.0.0.1");
         let (proxy, runtime) = (Arc::new(proxy), Handle::current());
 
         // A binary request with a password, sent on by a redirect to another server.
@@ -520,6 +551,26 @@ mod tests {
         tab.text = "typed meanwhile".into();
         answered(&mut tab).await;
         assert_eq!((tab.text.as_str(), tab.history.len()), ("typed meanwhile", 4));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sending_outside_the_scope_is_refused() {
+        let dir = std::env::temp_dir().join(format!("sharkhook-repeater-scope-{}", std::process::id()));
+        let proxy = Arc::new(Proxy::new(Store::open(&dir).unwrap(), Ca::load_or_create(&dir).unwrap(), false));
+        let runtime = Handle::current();
+        let (server, mut seen) = server(OK).await;
+
+        let mut tab = Tab { address: send::address(&server), ..Tab::default() };
+        assert!(!tab.in_scope(&proxy), "nothing is named yet, so nothing is a yes");
+        tab.send(&proxy, &runtime, true);
+        assert!(tab.waiting.is_none() && tab.error.contains("not in your scope"), "{}", tab.error);
+
+        proxy.scope.lock().unwrap().set(&send::address(&server));
+        assert!(tab.in_scope(&proxy));
+        tab.send(&proxy, &runtime, true);
+        answered(&mut tab).await;
+        assert!(tab.error.is_empty() && seen.recv().await.is_some(), "{}", tab.error);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -64,6 +64,12 @@ pub fn address(t: &Target) -> String {
     format!("{kind}://{host}:{}", t.port)
 }
 
+/// The `Host` header for a target: its port only where it is not the usual one.
+pub fn host_header(t: &Target) -> String {
+    let host = if t.host.contains(':') { format!("[{}]", t.host) } else { t.host.clone() };
+    if t.port == if t.tls { 443 } else { 80 } { host } else { format!("{host}:{}", t.port) }
+}
+
 pub fn target_of(flow: &Flow) -> Target {
     Target { host: flow.host.clone(), port: flow.port, tls: flow.kind == "https", ip: None }
 }
@@ -240,8 +246,6 @@ pub fn redirect(from: &Target, request: &[u8], answer: &[u8]) -> Option<(Target,
     let (to, path) = location(from, path, head.values("location").first()?)?;
     let becomes_get = (status == 303 && method != "HEAD") || (matches!(status, 301 | 302) && method == "POST");
     let elsewhere = (&to.host, to.port, to.tls) != (&from.host, from.port, from.tls);
-    let host = if to.host.contains(':') { format!("[{}]", to.host) } else { to.host.clone() };
-    let host = if to.port == if to.tls { 443 } else { 80 } { host } else { format!("{host}:{}", to.port) };
     let mut out = format!("{} {path} HTTP/1.1\r\n", if becomes_get { "GET" } else { method });
     for line in lines {
         let name = line.split(':').next().unwrap_or_default().to_ascii_lowercase();
@@ -252,7 +256,7 @@ pub fn redirect(from: &Target, request: &[u8], answer: &[u8]) -> Option<(Target,
             continue;
         }
         if elsewhere && name == "host" {
-            out += &format!("Host: {host}\r\n");
+            out += &format!("Host: {}\r\n", host_header(&to));
         } else {
             out += line;
             out += "\r\n";
@@ -361,6 +365,40 @@ fn one_chunked_body(mut rest: &[u8]) -> bool {
         let Some(next) = after.get(size..).and_then(|a| a.strip_prefix(b"\r\n")) else { return false };
         rest = next;
     }
+}
+
+/// Reads what comes back on a connection that `request` was already written to, timed from `started`: for a batch
+/// of connections opened and written ahead of time, then released together, where the usual pooled send would get
+/// in the way.
+pub async fn read_answer(io: &mut BufReader<Io>, method: &str, wait: Duration, started: Instant) -> io::Result<Answer> {
+    let head = async {
+        loop {
+            match read_head(io).await {
+                Ok(Some(head)) if (100..200).contains(&head.status()) && head.status() != 101 => continue,
+                Ok(Some(head)) => return Ok(head),
+                Ok(None) => return Err(bad("the server closed without answering")),
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let head = timeout(wait, head).await;
+    let head = head.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))??;
+    let status = head.status();
+    let (body, _) = framing(&head, Some(method));
+    let body = if status == 101 { Body::None } else { body };
+    let mut bytes = head.0;
+    let mut left = wait.saturating_sub(started.elapsed());
+    let endless = (300..400).contains(&status) && body == Body::Close;
+    if endless {
+        left = left.min(Duration::from_secs(1));
+    }
+    let done = {
+        let mut limited = (&mut *io).take(MAX_ANSWER);
+        timeout(left, relay(&mut limited, &mut bytes, body, None)).await
+    };
+    let complete = matches!(done, Ok(Ok(true)));
+    let cut = (!complete && !endless) || bytes.len() as u64 >= MAX_ANSWER;
+    Ok(Answer { bytes, status, millis: started.elapsed().as_millis() as u64, cut })
 }
 
 impl Proxy {
